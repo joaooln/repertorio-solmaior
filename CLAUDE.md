@@ -4,13 +4,13 @@ Guia para Claude Code trabalhar neste repositório. O README é a documentação
 
 ## O que é
 
-**Repertório Sol Maior** — app web (PWA) para gerenciar cifras de cavaquinho e montar repertórios de show. Single-user, sem autenticação. Veja README.md para a lista completa de funcionalidades.
+**Repertório Sol Maior** — app web (PWA) para gerenciar cifras de cavaquinho e montar repertórios de show. Leitura aberta e escrita protegida por senha de administrador (`ADMIN_PASSWORD` via header `X-Admin-Password`). Veja README.md para a lista completa de funcionalidades.
 
 ## Arquitetura em 30 segundos
 
-- **Backend:** um único arquivo `app.py` (Flask) com todas as rotas, helpers de transposição, importação via Gemini, geração de PDF (ReportLab), backups e QR code. ~1.700 linhas.
-- **Frontend:** `static/app.js` (vanilla JS, ~3.200 linhas) renderiza tudo dinamicamente no `<div id="app-main">`. Sem build step, sem framework, sem bundler.
-- **Camada offline:** `static/idb.js` é o wrapper IndexedDB; `static/sw.js` é o Service Worker (cache-first para shell, passa direto para `/api/*`).
+- **Backend:** `app.py` (Flask: rotas, DB, Gemini, backups, QR code), `cifra_utils.py` (normalização, limpeza, transposição com bemóis e parser Moises) e `pdf_gen.py` (PDFs ReportLab em memória via `BytesIO`).
+- **Frontend:** Vanilla JS sem bundler nem framework: `static/chords.js` (acordes/transposição/parse/render), `static/cavaquinho.js` (diagramas SVG na afinação D–G–B–D) e `static/app.js` (UI, offline/sync, modo palco, pedal iOS, metrônomo Web Audio).
+- **Camada offline:** `static/idb.js` é o wrapper IndexedDB; `static/sw.js` é o Service Worker (cache-first para shell, passa direto para `/api/*`). Em rede instável (erro de `fetch`), escritas também caem automaticamente na fila `pending`.
 - **Banco:** PostgreSQL (Supabase). Tabelas: `musicas`, `repertorios`, `repertorio_musicas` e `backups` (cópias JSON completas da biblioteca, as 15 mais recentes; a diária é criada pelo cron em `/health`). Migrações via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` dentro de `init_db()`.
 - **IDs:** `gen_id()` retorna os 8 primeiros chars de um UUID4 — IDs curtos em todo lugar (musicas, repertorios).
 - **Deploy:** Vercel (`vercel.json` aponta tudo para `app.py`) + cron diário em `/health` para keep-alive do Supabase free tier. Procfile existe para Heroku-like (`gunicorn app:app`).
@@ -31,8 +31,8 @@ Guia para Claude Code trabalhar neste repositório. O README é a documentação
 - **`sslmode='require'`** está hardcoded em `get_db()`. Se for usar Postgres local sem SSL, vai precisar ajustar.
 - **Modelos Gemini:** `GEMINI_PREFERRED` é uma lista ordenada por preferência (free tier primeiro). `call_gemini()` usa o pacote `google-genai` e faz fallback automático em 429/503/404 ou resposta vazia. Ao adicionar modelos novos, coloque na ordem certa.
 - **Toda gravação de música passa por `limpar_cifra`/`limpar_tabela`/`limpar_texto`** (NFC, sem caracteres invisíveis, acordes que vieram como letra voltam para `acordes`). Rota nova que grava cifra deve usar essas funções; `/api/biblioteca/limpar` reaplica em todo o banco.
-- **Transposição:** acontece tanto no backend (`/api/musicas/<id>/transpor`) quanto no frontend (modo apresentação). O regex em `transpoe_linha` cobre acordes complexos (`Cm7/G`, `F#sus4`, etc.) — mexer com cuidado.
-- **Service Worker:** ao mudar assets do shell, **incrementar `CACHE_NAME`** em `static/sw.js` (`solmaior-shell-vN`) ou os usuários ficam com a versão antiga em cache.
+- **Transposição:** acontece tanto no backend (`cifra_utils.py`, `/api/musicas/<id>/transpor`) quanto no frontend (`static/chords.js`, editor e palco). Ambos preservam alinhamento de colunas, usam `ACORDE_RE` / `CHORD_TOKEN_RE` (cobrindo acordes complexos como `Bm7(5-)/F`) e respeitam bemóis em tons como `F`, `Bb`, `Eb`, `Dm`, `Gm`.
+- **Service Worker:** ao mudar assets do shell, **incrementar `CACHE_NAME`** em `static/sw.js` (`solmaior-shell-vN`) ou os usuários ficam com a versão antiga em cache. Todos os scripts de `templates/index.html` e ícones PNG precisam estar em `SHELL_ASSETS`.
 - **Service Worker NÃO cacheia `/api/*`** — quem cuida do offline para API é o `idb.js` no app.
 - **Handler global de exceção** em `app.py` (`handle_exception`) devolve JSON: `erro` é a mensagem amigável que a tela mostra, `detalhe` e o log do Vercel trazem o erro técnico. Não devolva `str(e)` em `erro`.
 - **Conexão com o banco é reaproveitada** por thread em `get_db()` (abrir uma nova custa ~1s). Ela faz `rollback` ao sair: toda escrita precisa de `conn.commit()` explícito.

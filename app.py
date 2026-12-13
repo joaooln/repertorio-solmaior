@@ -1,32 +1,103 @@
 """
-Repertório Sol Maior — Backend Flask + SQLite
+Repertório Sol Maior — Backend Flask + PostgreSQL
 """
-import os, json, re, subprocess, sys, psycopg2, io, unicodedata, base64, threading, time, traceback
+import base64
+import hmac
+import io
+import ipaddress
+import json
+import os
+import re
+import threading
+import time
+import traceback
 from contextlib import contextmanager
-from psycopg2.extras import RealDictCursor
 from datetime import datetime, timedelta, timezone
-from flask import Flask, request, jsonify, render_template, send_file
-from werkzeug.exceptions import HTTPException
-from google import genai
-from google.genai import types as genai_types
+from functools import wraps
+from urllib.parse import urlparse
+
+import psycopg2
 import requests
 from bs4 import BeautifulSoup
+from flask import Flask, jsonify, render_template, request, send_file
+from google import genai
+from google.genai import types as genai_types
+from psycopg2.extras import RealDictCursor
+from werkzeug.exceptions import HTTPException
+
+from cifra_utils import (
+    ACORDE_RE,
+    ENHAR,
+    INVISIVEIS_RE,
+    LIXO_TITULO_RE,
+    NOTAS,
+    NOTAS_BEMOL,
+    SECOES_PDF,
+    TONS_BEMOL,
+    eh_linha_acordes,
+    eh_secao,
+    indent,
+    limpar_cifra,
+    limpar_tabela,
+    limpar_texto,
+    lista_json,
+    nome_secao,
+    normaliza,
+    parse_moises_pdf,
+    pdf_txt,
+    remove_acentos,
+    sanitizar_pdf,
+    tom_apos_st,
+    transpoe_acorde,
+    transpoe_cifra,
+    transpoe_linha,
+    transpoe_tabela,
+    usar_bemol,
+)
+from pdf_gen import (
+    cifra_flowables,
+    gerar_pdf_musica,
+    gerar_pdf_repertorio,
+    grade_flowables,
+)
 
 app = Flask(__name__)
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
-from functools import wraps
+_ADMIN_DEFAULT = "solmaior123"
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", _ADMIN_DEFAULT)
+if ADMIN_PASSWORD == _ADMIN_DEFAULT:
+    print("[segurança] AVISO: ADMIN_PASSWORD não definida — usando senha padrão. Defina ADMIN_PASSWORD no ambiente.")
 
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "solmaior123")
 
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        pw = request.headers.get("X-Admin-Password")
-        if not pw or pw != ADMIN_PASSWORD:
+        pw = request.headers.get("X-Admin-Password") or ""
+        if not pw or not hmac.compare_digest(pw, ADMIN_PASSWORD):
             return jsonify({'erro': 'Senha de administrador inválida ou não fornecida'}), 401
         return f(*args, **kwargs)
     return decorated_function
+
+
+def validar_url_externa(url):
+    """Aceita apenas http(s) público, bloqueando hosts locais ou IPs privados (SSRF)."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().strip('.')
+    if host in ('localhost', '0.0.0.0') or host.endswith(('.local', '.internal')):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 # ─── Banco de dados ────────────────────────────────────────────────────────────
@@ -155,201 +226,7 @@ def agora_utc():
 def now_iso():
     return agora_utc().isoformat()
 
-# ─── Helpers ───────────────────────────────────────────────────────────────────
-def remove_acentos(texto):
-    if not texto: return ''
-    return ''.join(c for c in unicodedata.normalize('NFD', str(texto)) if unicodedata.category(c) != 'Mn')
-
-def sanitizar_pdf(texto):
-    if not texto: return ''
-    return unicodedata.normalize('NFC', str(texto)).replace('♭', 'b').replace('♯', '#')
-
-def pdf_txt(texto):
-    return sanitizar_pdf(texto).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-
-INVISIVEIS_RE = re.compile('[\u200b-\u200d\u2060\ufeff]')
-
-def limpar_texto(s):
-    s = unicodedata.normalize('NFC', str(s or ''))
-    return INVISIVEIS_RE.sub('', s).replace('\u00a0', ' ').replace('\t', '    ').replace('\r', '')
-
-def lista_json(v):
-    if isinstance(v, str):
-        try: v = json.loads(v or '[]')
-        except ValueError: return []
-    return v if isinstance(v, list) else []
-
-def limpar_cifra(cifra):
-    # Normaliza texto e devolve linhas de acordes salvas como letra para o campo acordes
-    res, secao = [], ''
-    for l in lista_json(cifra):
-        if not isinstance(l, dict): continue
-        ac = limpar_texto(l.get('acordes')).rstrip()
-        le = limpar_texto(l.get('letra')).rstrip()
-        if not ac.strip(): ac = ''
-        if not le.strip(): le = ''
-        m = re.match(r'^\[(.+)\]$', le.strip())
-        nova = m.group(1).strip() if m and not ac else limpar_texto(l.get('secao')).strip().strip('[]').strip()
-        if nova:
-            if secao: res.append({'secao': secao, 'acordes': '', 'letra': ''})
-            secao = nova
-        if m and not ac: continue
-        ac = ac.replace('♭', 'b').replace('♯', '#')
-        if not ac and le and eh_linha_acordes(le.strip().replace('♭', 'b').replace('♯', '#')):
-            ac, le = le.replace('♭', 'b').replace('♯', '#'), ''
-        ant = res[-1] if res else None
-        if ant and not ac and le and ant['acordes'] and not ant['letra'] and not secao:
-            ant['letra'] = le
-            continue
-        if not ac and not le: continue
-        res.append({'secao': secao, 'acordes': ac, 'letra': le})
-        secao = ''
-    if secao: res.append({'secao': secao, 'acordes': '', 'letra': ''})
-    return res
-
-def limpar_tabela(tabela):
-    res = []
-    for s in lista_json(tabela):
-        if not isinstance(s, dict): continue
-        grid = [[limpar_texto(c).strip() for c in row]
-                for row in (s.get('grid') or []) if isinstance(row, list) and row]
-        res.append({**s, 'nome_secao': limpar_texto(s.get('nome_secao')).strip(), 'grid': grid})
-    return res
-
-def cifra_flowables(cifra, secao_st, letra_st, cor_acorde):
-    from reportlab.platypus import Paragraph, Flowable
-    from reportlab.pdfbase.pdfmetrics import stringWidth
-
-    F_AC, F_LE, T_AC, T_LE, PAD = 'Helvetica-Bold', 'Helvetica', 9.5, 10.5, 3
-
-    class LinhaCifra(Flowable):
-        """Acordes desenhados exatamente sobre a sílaba da letra, como um bloco único."""
-        def __init__(self, acordes, letra):
-            super().__init__()
-            self.acordes = [(m.start(), sanitizar_pdf(m.group())) for m in re.finditer(r'\S+', acordes)]
-            self.letra = sanitizar_pdf(letra)
-
-        def _posicoes(self, esc):
-            ta, tl = T_AC * esc, T_LE * esc
-            esp_le, esp_ac = stringWidth(' ', F_LE, tl), stringWidth(' ', F_AC, ta)
-            pos, fim = [], 0
-            for col, ac in self.acordes:
-                if self.letra:
-                    x = stringWidth(self.letra[:col], F_LE, tl) + max(0, col - len(self.letra)) * esp_le
-                else:
-                    x = fim + (3 * esp_ac if pos else 0)
-                x = max(x, fim)
-                pos.append((x, ac))
-                fim = x + stringWidth(ac, F_AC, ta) + esp_ac
-            return pos, max(fim, stringWidth(self.letra, F_LE, tl))
-
-        def wrap(self, aw, ah):
-            self.esc = 1
-            self.pos, largura = self._posicoes(1)
-            if largura > aw:
-                self.esc = max(0.6, aw / largura)
-                self.pos, _ = self._posicoes(self.esc)
-            self.h_le = T_LE * self.esc * 1.3 if self.letra else 0
-            self.h_ac = T_AC * self.esc * 1.3 if self.acordes else 0
-            self.width, self.height = aw, self.h_le + self.h_ac + PAD
-            return self.width, self.height
-
-        def draw(self):
-            c = self.canv
-            if self.letra:
-                c.setFillColor(letra_st.textColor)
-                c.setFont(F_LE, T_LE * self.esc)
-                c.drawString(0, PAD + T_LE * self.esc * 0.3, self.letra)
-            if self.acordes:
-                c.setFillColor(cor_acorde)
-                c.setFont(F_AC, T_AC * self.esc)
-                for x, ac in self.pos:
-                    c.drawString(x, PAD + self.h_le + T_AC * self.esc * 0.3, ac)
-
-    out, secao_atual = [], ''
-    for l in limpar_cifra(cifra):
-        if l['secao'] and l['secao'] != secao_atual:
-            secao_atual = l['secao']
-            out.append(Paragraph(pdf_txt(l['secao']), secao_st))
-        if l['acordes']:
-            out.append(LinhaCifra(l['acordes'], l['letra']))
-        elif l['letra']:
-            out.append(Paragraph(pdf_txt(l['letra']), letra_st))
-    return out
-
-def grade_flowables(tabela, tab_sec_st, cores):
-    from reportlab.platypus import Paragraph, Spacer, Table, TableStyle
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.units import cm
-    out = []
-    for secao in tabela or []:
-        out.append(Paragraph(pdf_txt(secao.get('nome_secao', '')).upper(), tab_sec_st))
-        grid = [[sanitizar_pdf(c) for c in row] + [''] * (4 - len(row)) for row in secao.get('grid') or [] if row]
-        if grid:
-            t = Table(grid, colWidths=[(A4[0] - 4*cm) / 4] * 4, rowHeights=32)
-            t.setStyle(TableStyle([
-                ('GRID',        (0,0), (-1,-1), 0.5, cores['linha']),
-                ('ALIGN',       (0,0), (-1,-1), 'CENTER'),
-                ('VALIGN',      (0,0), (-1,-1), 'MIDDLE'),
-                ('FONTNAME',    (0,0), (-1,-1), 'Helvetica-Bold'),
-                ('FONTSIZE',    (0,0), (-1,-1), 11),
-                ('TEXTCOLOR',   (0,0), (-1,-1), cores['texto']),
-                ('ROWBACKGROUNDS', (0,0), (-1,-1), [cores['fundo'], cores['fundo_alt']]),
-            ]))
-            out.append(t)
-        out.append(Spacer(1, 0.3*cm))
-    return out
-
-NOTAS = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B']
-ENHAR = {'Db':'C#','Eb':'D#','Fb':'E','Gb':'F#','Ab':'G#','Bb':'A#','Cb':'B'}
-
-def normaliza(n):
-    if not n: return ''
-    clean = str(n).replace('♭', 'b').replace('♯', '#')
-    return ENHAR.get(clean, clean)
-
-def transpoe_acorde(acorde, st):
-    if st == 0: return acorde
-    if '/' in acorde:
-        return '/'.join(transpoe_acorde(p, st) for p in acorde.split('/'))
-    m = re.match(r'^([A-G][b#]?)(.*)$', acorde)
-    if not m: return acorde
-    raiz, suf = m.group(1), m.group(2)
-    raiz = normaliza(raiz)
-    if raiz not in NOTAS: return acorde
-    idx = (NOTAS.index(raiz) + st) % 12
-    return NOTAS[idx] + suf
-
-def transpoe_linha(linha, st):
-    return re.sub(
-        r'\b([A-G][b#]?(?:m|maj|min|dim|aug|sus|add|M|7M|\+)?[0-9]?(?:/[A-G][b#]?)?)(?![A-Za-z0-9#])',
-        lambda m: transpoe_acorde(m.group(0), st),
-        linha
-    )
-
-def transpoe_cifra(cifra, st):
-    return [
-        {**c, 'acordes': transpoe_linha(c.get('acordes',''), st)}
-        for c in cifra
-    ]
-
-def transpoe_tabela(tabela, st):
-    resultado = []
-    for s in tabela:
-        novo_grid = [
-            [cell if cell == '%' else transpoe_acorde(cell, st) for cell in row]
-            for row in s.get('grid', [])
-        ]
-        resultado.append({**s, 'grid': novo_grid})
-    return resultado
-
-def tom_apos_st(tom, st):
-    m = re.match(r'^([A-G][b#]?)(.*)', tom)
-    if not m: return tom
-    raiz = normaliza(m.group(1))
-    if raiz not in NOTAS: return tom
-    idx = (NOTAS.index(raiz) + st) % 12
-    return NOTAS[idx] + m.group(2)
+# ─── Fetch web para importação ─────────────────────────────────────────────────
 
 def _fetch_direct(url):
     """Busca direta — funciona local e em sites sem proteção anti-bot."""
@@ -423,7 +300,6 @@ def _fetch_jina(url):
     if api_key:
         headers['Authorization'] = f'Bearer {api_key}'
 
-    import time
     delays = [0, 2, 5]  # 3 tentativas
     last_status = None
     for i, delay in enumerate(delays):
@@ -651,16 +527,18 @@ def transpor_musica(mid):
                 tom_atual = row['tom']
                 ra = re.match(r'^([A-G][b#]?)', normaliza(tom_atual))
                 ro = re.match(r'^([A-G][b#]?)', normaliza(tom_orig))
+                novo_tom = tom_orig
+                bemol = usar_bemol(novo_tom)
                 if ra and ro and ra.group(1) in NOTAS and ro.group(1) in NOTAS:
                     st_back = (NOTAS.index(normaliza(ro.group(1))) - NOTAS.index(normaliza(ra.group(1)))) % 12
                     if st_back > 6: st_back -= 12
-                    cifra = transpoe_cifra(cifra, st_back)
-                    tabela = transpoe_tabela(tabela, st_back)
-                novo_tom = tom_orig
+                    cifra = transpoe_cifra(cifra, st_back, bemol=bemol)
+                    tabela = transpoe_tabela(tabela, st_back, bemol=bemol)
             else:
-                cifra = transpoe_cifra(cifra, st)
-                tabela = transpoe_tabela(tabela, st)
                 novo_tom = tom_apos_st(row['tom'], st)
+                bemol = usar_bemol(novo_tom)
+                cifra = transpoe_cifra(cifra, st, bemol=bemol)
+                tabela = transpoe_tabela(tabela, st, bemol=bemol)
 
             cur.execute(
                 "UPDATE musicas SET tom=%s, cifra_json=%s, tabela_json=%s, atualizado_em=%s WHERE id=%s",
@@ -839,11 +717,8 @@ Artista / Canal: {artista}
 REGRAS OBRIGATÓRIAS DE LETRA E HARMÔNIA:
 1. LETRA REAL E COMPLETA: Use a letra REAL oficial gravada por este artista e composta pelos autores.
    - NUNCA invente versos, rimas falsas ou repetições genéricas.
-   - Se for 'Peba na Pimenta', a letra REAL oficial é de João do Vale / Marinês e começa exatamente com:
-     'Seu Malaquias preparou / Cinco peba na pimenta / Só do povo de Campinas / Seu Malaquias convidou mais de quarenta...'
-     Seguida por: 'Entre todos os convidados / Pra comer peba, foi também Maria Benta... / Ai, ai, ai, seu Malaquias / Ai, ai, você disse que não ardia...'.
 2. CIFRA DE CAVAQUINHO: Coloque os acordes reais correspondentes para cavaquinho (com passagens harmônicas, dominantes secundários e preparações típicas do forró/samba).
-3. GRADE DE COMPASSOS: Monte a 'tabela' de 4 colunas com a sequência dos compassos (estilo Victor Cazzoli), '% ' indica repetição do acorde anterior.
+3. GRADE DE COMPASSOS: Monte a 'tabela' de 4 colunas com a sequência dos compassos (estilo Victor Cazzoli), '%' indica repetição do acorde anterior.
 
 ESTRUTURA DO JSON:
 {{
@@ -870,10 +745,10 @@ Retorne SOMENTE o JSON válido, sem texto explicativo e sem markdown."""
 @app.route('/api/musicas/importar', methods=['POST'])
 @admin_required
 def importar_musica():
-    url = request.json.get('url', '').strip()
-    substituir = request.json.get('substituir', False)
-    if not url:
-        return jsonify({'erro': 'URL inválida'}), 400
+    url = (request.json or {}).get('url', '').strip()
+    substituir = (request.json or {}).get('substituir', False)
+    if not url or not validar_url_externa(url):
+        return jsonify({'erro': 'URL inválida. Use um endereço público http:// ou https://.'}), 400
 
     # Verifica duplicata por URL antes de chamar a IA
     with get_db() as conn:
@@ -1016,94 +891,6 @@ REGRAS IMPORTANTES:
         raise
 
 # ─── Importar PDF (Moises.ai) ─────────────────────────────────────────────────
-ACORDE_RE = re.compile(
-    r'^[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|º|°|\+|(?<=[#b])o)?'
-    r'(?:[0-9]{1,2}|M|[#b+-][0-9]{1,2}|sus[0-9]?|add[0-9]{1,2}|dim|\([^)]*\))*'
-    r'(?:/[A-G][#b]?)?\.?$'
-)
-SECOES_PDF = {
-    'INTRO': 'Intro', 'INTRODUÇÃO': 'Intro', 'VERSO': 'Verso', 'VERSE': 'Verso',
-    'PRÉ-REFRÃO': 'Pré-Refrão', 'PRE-REFRÃO': 'Pré-Refrão', 'PRE-CHORUS': 'Pré-Refrão',
-    'REFRÃO': 'Refrão', 'CHORUS': 'Refrão', 'PONTE': 'Ponte', 'BRIDGE': 'Ponte',
-    'SOLO': 'Solo', 'INSTRUMENTAL': 'Instrumental', 'OUTRO': 'Final', 'FINAL': 'Final',
-}
-LIXO_TITULO_RE = re.compile(
-    r'\s*[\(\[][^)\]]*(oficial|official|clipe|lyric|v[ií]deo|[áa]udio|visualizer|ao vivo|live|\bhd\b|4k)[^)\]]*[\)\]]',
-    re.I
-)
-
-def eh_linha_acordes(t):
-    tokens = t.split()
-    return bool(tokens) and all(
-        ACORDE_RE.match(tk) or tk in ('|', '%', '-') or re.match(r'^\(?(?:x\d+|\d+x)\)?$', tk, re.I)
-        for tk in tokens
-    )
-
-def eh_secao(t):
-    return len(t) <= 25 and t == t.upper() and bool(re.match(r'^[A-ZÀ-Ý][A-ZÀ-Ý \-]*\d*$', t))
-
-def nome_secao(t):
-    return SECOES_PDF.get(t, t.title())
-
-def indent(l):
-    return len(l) - len(l.lstrip(' '))
-
-def parse_moises_pdf(dados):
-    from pypdf import PdfReader
-    reader = PdfReader(io.BytesIO(dados))
-    linhas = []
-    for p in reader.pages:
-        linhas.extend((p.extract_text(extraction_mode='layout') or '').split('\n'))
-    linhas = [unicodedata.normalize('NFC', l.rstrip().replace('\t', '    '))
-              for l in linhas if 'moises.ai' not in l.lower()]
-
-    titulo_pdf, tom, corpo = '', 'C', []
-    for l in linhas:
-        t = l.strip()
-        if not t and not corpo: continue
-        mk = re.match(r'^(?:key|tom|tonalidade)\s*:\s*([A-G][#b]?)\s*(\w+)?', t, re.I)
-        if mk and tom == 'C' and not corpo:
-            tom = mk.group(1) + ('m' if (mk.group(2) or '').lower() in ('minor', 'menor') else '')
-        elif not titulo_pdf:
-            titulo_pdf = t
-        else:
-            corpo.append(l)
-
-    nome = LIXO_TITULO_RE.sub('', titulo_pdf).strip(' -|')
-    partes = [p.strip() for p in re.split(r'\s+[-–—|]\s+', nome, maxsplit=1) if p.strip()]
-    artista, titulo = (partes[0], partes[1]) if len(partes) == 2 else ('', nome)
-
-    cifra, secao, pendente, teve_secao = [], '', None, False
-
-    def push(acordes, letra):
-        nonlocal secao
-        cifra.append({'secao': secao or ('' if teve_secao or cifra or letra else 'Intro'),
-                      'acordes': acordes, 'letra': letra})
-        secao = ''
-
-    def so_acordes(l):
-        return '  '.join(l.split())
-
-    for l in corpo:
-        t = l.strip()
-        if not t: continue
-        if eh_linha_acordes(t):
-            if pendente is not None: push(so_acordes(pendente), '')
-            pendente = l
-        elif eh_secao(t):
-            if pendente is not None: push(so_acordes(pendente), '')
-            pendente, secao, teve_secao = None, nome_secao(t), True
-        elif pendente is not None:
-            ind = min(indent(pendente), indent(l))
-            push(pendente[ind:].rstrip(), l[ind:].rstrip())
-            pendente = None
-        else:
-            push('', t)
-    if pendente is not None: push(so_acordes(pendente), '')
-
-    return {'titulo': titulo or 'Sem título', 'artista': artista, 'tom': tom,
-            'titulo_pdf': titulo_pdf, 'cifra_tradicional': cifra}
-
 @app.route('/api/musicas/importar-pdf', methods=['POST'])
 @admin_required
 def importar_pdf():
@@ -1132,18 +919,21 @@ def listar_repertorios():
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM repertorios ORDER BY nome")
             reps = cur.fetchall()
+            cur.execute("""
+                SELECT rm.repertorio_id, m.id, m.titulo, m.artista, m.tom, m.bpm, m.duracao_min, rm.posicao
+                FROM repertorio_musicas rm
+                JOIN musicas m ON m.id = rm.musica_id
+                ORDER BY rm.repertorio_id, rm.posicao
+            """)
+            por_rep = {}
+            for row in cur.fetchall():
+                m = dict(row)
+                rid = m.pop('repertorio_id')
+                por_rep.setdefault(rid, []).append(m)
             result = []
             for r in reps:
-                cur.execute("""
-                    SELECT m.id, m.titulo, m.artista, m.tom, rm.posicao
-                    FROM repertorio_musicas rm
-                    JOIN musicas m ON m.id = rm.musica_id
-                    WHERE rm.repertorio_id = %s
-                    ORDER BY rm.posicao
-                """, (r['id'],))
-                musicas = cur.fetchall()
                 d = dict(r)
-                d['musicas'] = [dict(m) for m in musicas]
+                d['musicas'] = por_rep.get(r['id'], [])
                 result.append(d)
             return jsonify(result)
 
@@ -1204,6 +994,32 @@ def deletar_repertorio(rid):
         conn.commit()
     return jsonify({'ok': True})
 
+
+@app.route('/api/repertorios/<rid>/duplicar', methods=['POST'])
+@admin_required
+def duplicar_repertorio(rid):
+    d = request.json or {}
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM repertorios WHERE id=%s", (rid,))
+            orig = cur.fetchone()
+            if not orig:
+                return jsonify({'erro': 'Não encontrado'}), 404
+            novo_id = d.get('id') or gen_id()
+            novo_nome = limpar_texto(d.get('nome') or f"{orig['nome']} (cópia)").strip()
+            n = now_iso()
+            cur.execute(
+                "INSERT INTO repertorios (id, nome, criado_em, atualizado_em) VALUES (%s,%s,%s,%s)",
+                (novo_id, novo_nome, n, n)
+            )
+            cur.execute("""
+                INSERT INTO repertorio_musicas (repertorio_id, musica_id, posicao)
+                SELECT %s, musica_id, posicao FROM repertorio_musicas WHERE repertorio_id=%s
+                ORDER BY posicao
+            """, (novo_id, rid))
+        conn.commit()
+    return jsonify({'ok': True, 'id': novo_id, 'nome': novo_nome})
+
 # ─── Gerar PDF ─────────────────────────────────────────────────────────────────
 @app.route('/api/repertorios/<rid>/pdf', methods=['GET'])
 def gerar_pdf(rid):
@@ -1229,161 +1045,8 @@ def gerar_pdf(rid):
         m['tabela'] = json.loads(m['tabela_json'])
         musicas.append(m)
 
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib import colors
-    from reportlab.lib.units import cm
-    from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer,
-                                     Table, TableStyle, PageBreak, HRFlowable)
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.enums import TA_CENTER, TA_LEFT
-    from reportlab.platypus.flowables import AnchorFlowable
-    import tempfile
-
-    tmp = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
-    output_path = tmp.name
-    tmp.close()
-
-    styles = getSampleStyleSheet()
-
-    GOLD       = colors.HexColor('#d4a853')
-    GOLD_LIGHT = colors.HexColor('#fbf8f1')
-    DARK       = colors.HexColor('#1a1815')
-    MUTED      = colors.HexColor('#757067')
-    GREY_LINE  = colors.HexColor('#e8e5df')
-
-    titulo_st  = ParagraphStyle('T',  parent=styles['Normal'], fontSize=20, fontName='Helvetica-Bold', textColor=DARK, spaceAfter=8, leading=26)
-    artista_st = ParagraphStyle('A',  parent=styles['Normal'], fontSize=11, fontName='Helvetica', textColor=MUTED, spaceAfter=16, leading=14)
-    secao_st   = ParagraphStyle('S',  parent=styles['Normal'], fontSize=9,  fontName='Helvetica-Bold', textColor=GOLD, spaceBefore=10, spaceAfter=4, leading=12, keepWithNext=1)
-    CHORD      = colors.HexColor('#8a6414')
-    letra_st   = ParagraphStyle('L',  parent=styles['Normal'], fontSize=10, fontName='Helvetica', textColor=DARK, spaceAfter=4, leading=14)
-    tab_sec_st = ParagraphStyle('TS', parent=styles['Normal'], fontSize=10, fontName='Helvetica-Bold', textColor=DARK, alignment=TA_CENTER, spaceBefore=12, spaceAfter=8, keepWithNext=1)
-    indice_h   = ParagraphStyle('IH', parent=styles['Normal'], fontSize=16, fontName='Helvetica-Bold', textColor=DARK, spaceAfter=16)
-    link_st    = ParagraphStyle('LK', parent=styles['Normal'], fontSize=11, fontName='Helvetica', leading=20, textColor=DARK)
-
-    CORES_GRADE = {'linha': GREY_LINE, 'texto': DARK, 'fundo': colors.white, 'fundo_alt': GOLD_LIGHT}
-
-    def add_page_number(canvas, doc):
-        page_num = canvas.getPageNumber()
-        canvas.setFont("Helvetica", 8)
-        canvas.setFillColor(MUTED)
-        canvas.drawRightString(A4[0] - 2*cm, 1*cm, f"Página {page_num}")
-        if page_num > 1:
-            canvas.setStrokeColor(GREY_LINE)
-            canvas.setLineWidth(0.5)
-            canvas.line(2*cm, A4[1] - 1.2*cm, A4[0] - 2*cm, A4[1] - 1.2*cm)
-            canvas.drawString(2*cm, A4[1] - 1.05*cm, sanitizar_pdf(rep['nome']).upper())
-
-    doc = SimpleDocTemplate(output_path, pagesize=A4,
-        rightMargin=2*cm, leftMargin=2*cm, topMargin=2.5*cm, bottomMargin=2*cm)
-    story = []
-
-    # ── Helpers reutilizáveis ──────────────────────────────────────────────────
-    def add_capa(subtitulo=''):
-        story.append(Spacer(1, 6*cm))
-        story.append(Paragraph("REPERTÓRIO OFICIAL", ParagraphStyle('SubCapa', parent=styles['Normal'],
-            fontSize=10, fontName='Helvetica', textColor=GOLD, alignment=TA_CENTER, spaceAfter=12)))
-        story.append(Paragraph(pdf_txt(rep['nome']), ParagraphStyle('C', parent=styles['Normal'],
-            fontSize=32, fontName='Helvetica-Bold', textColor=DARK, alignment=TA_CENTER, spaceAfter=14, leading=38)))
-        story.append(HRFlowable(width="30%", thickness=1.5, color=GOLD, spaceAfter=20, hAlign='CENTER'))
-        info = subtitulo or f"{len(musicas)} música{'s' if len(musicas)!=1 else ''}"
-        story.append(Paragraph(info, ParagraphStyle('CS', parent=styles['Normal'],
-            fontSize=11, fontName='Helvetica', textColor=MUTED, alignment=TA_CENTER, spaceAfter=6)))
-        story.append(PageBreak())
-
-    def add_sumario():
-        story.append(Paragraph("Índice de Músicas", indice_h))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=GREY_LINE, spaceAfter=16))
-        for i, m in enumerate(musicas, 1):
-            link = (f'<a href="#musica_{i}" color="#1a1815">{i:02d}. <b>{pdf_txt(m["titulo"])}</b></a>'
-                    f' <font color="#757067">— {pdf_txt(m["artista"])}</font>'
-                    f' <font color="#d4a853">&nbsp;[Tom: {pdf_txt(m["tom"])}]</font>')
-            story.append(Paragraph(link, link_st))
-            story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor('#fcfbf9'), spaceAfter=4, spaceBefore=4))
-        story.append(PageBreak())
-
-    def add_cifra(m, i):
-        story.append(AnchorFlowable(f'musica_{i}'))
-        story.append(Paragraph(pdf_txt(m['titulo']), titulo_st))
-        info_linha = f"{pdf_txt(m['artista'])} &nbsp; • &nbsp; Tom: <b><font color='#d4a853'>{pdf_txt(m['tom'])}</font></b>"
-        story.append(Paragraph(info_linha, artista_st))
-        story.append(Paragraph("CIFRA COMPLETA", ParagraphStyle('ST1', parent=styles['Normal'],
-            fontSize=8, fontName='Helvetica-Bold', textColor=colors.white, spaceAfter=12,
-            backColor=DARK, alignment=TA_CENTER)))
-        story.extend(cifra_flowables(m['cifra_tradicional'], secao_st, letra_st, CHORD))
-        story.append(PageBreak())
-
-    def add_tabela(m, i):
-        story.append(AnchorFlowable(f'musica_{i}'))
-        story.append(Paragraph(pdf_txt(m['titulo']), titulo_st))
-        info_linha = f"{pdf_txt(m['artista'])} &nbsp; • &nbsp; Tom: <b><font color='#d4a853'>{pdf_txt(m['tom'])}</font></b>"
-        story.append(Paragraph(info_linha, artista_st))
-        story.append(Paragraph("MAPA DE ACORDES", ParagraphStyle('ST2', parent=styles['Normal'],
-            fontSize=8, fontName='Helvetica-Bold', textColor=colors.white, spaceAfter=12,
-            backColor=GOLD, alignment=TA_CENTER)))
-        story.extend(grade_flowables(m['tabela'], tab_sec_st, CORES_GRADE))
-        story.append(PageBreak())
-
-    # ── Modos de geração ──────────────────────────────────────────────────────
-    if modo == 'setlist':
-        # Lista de palco: nome do show, músicas em ordem com número, título, artista e tom em fonte grande
-        doc2 = SimpleDocTemplate(output_path, pagesize=A4,
-            rightMargin=1.5*cm, leftMargin=1.5*cm, topMargin=2*cm, bottomMargin=2*cm)
-
-        sl_titulo = ParagraphStyle('SLT', parent=styles['Normal'],
-            fontSize=28, fontName='Helvetica-Bold', textColor=DARK, alignment=TA_CENTER, spaceAfter=6, leading=34)
-        sl_sub    = ParagraphStyle('SLS', parent=styles['Normal'],
-            fontSize=12, fontName='Helvetica', textColor=MUTED, alignment=TA_CENTER, spaceAfter=30)
-        sl_num    = ParagraphStyle('SLN', parent=styles['Normal'],
-            fontSize=13, fontName='Helvetica-Bold', textColor=GOLD, leading=16)
-        sl_song   = ParagraphStyle('SLM', parent=styles['Normal'],
-            fontSize=22, fontName='Helvetica-Bold', textColor=DARK, leading=26, spaceAfter=2)
-        sl_info   = ParagraphStyle('SLI', parent=styles['Normal'],
-            fontSize=14, fontName='Helvetica', textColor=MUTED, leading=18, spaceAfter=0)
-
-        sl_story = []
-        sl_story.append(Paragraph(pdf_txt(rep['nome']), sl_titulo))
-        sl_story.append(Paragraph(f"{len(musicas)} músicas", sl_sub))
-        sl_story.append(HRFlowable(width="100%", thickness=1, color=GOLD, spaceAfter=20))
-
-        for i, m in enumerate(musicas, 1):
-            sl_story.append(Paragraph(f"{i:02d}.", sl_num))
-            sl_story.append(Paragraph(pdf_txt(m['titulo']), sl_song))
-            sl_story.append(Paragraph(
-                f"{pdf_txt(m['artista'])} &nbsp;&nbsp; <font color='#d4a853'><b>Tom: {pdf_txt(m['tom'])}</b></font>",
-                sl_info))
-            sl_story.append(HRFlowable(width="100%", thickness=0.5, color=GREY_LINE,
-                spaceBefore=14, spaceAfter=14))
-
-        doc2.build(sl_story)
-        sufixo = '_setlist'
-
-    elif modo == 'cifra':
-        add_capa('Cifras e letras')
-        add_sumario()
-        for i, m in enumerate(musicas, 1):
-            add_cifra(m, i)
-        doc.build(story, onFirstPage=add_page_number, onLaterPages=add_page_number)
-        sufixo = '_cifras'
-
-    elif modo == 'tabela':
-        add_capa('Mapa de acordes')
-        add_sumario()
-        for i, m in enumerate(musicas, 1):
-            add_tabela(m, i)
-        doc.build(story, onFirstPage=add_page_number, onLaterPages=add_page_number)
-        sufixo = '_tabelas'
-
-    else:  # completo
-        add_capa()
-        add_sumario()
-        for i, m in enumerate(musicas, 1):
-            add_cifra(m, i)
-            add_tabela(m, i)
-        doc.build(story, onFirstPage=add_page_number, onLaterPages=add_page_number)
-        sufixo = '_completo'
-
-    nome_arquivo = sanitizar_pdf(rep['nome']).replace(' ', '_') + sufixo + '.pdf'
-    return send_file(output_path, as_attachment=True, download_name=nome_arquivo, mimetype='application/pdf')
+    buf, nome_arquivo = gerar_pdf_repertorio(rep, musicas, modo=modo)
+    return send_file(buf, as_attachment=True, download_name=nome_arquivo, mimetype='application/pdf')
 
 # ─── PDF de música individual ─────────────────────────────────────────────────
 @app.route('/api/musicas/<mid>/pdf', methods=['GET'])
@@ -1398,59 +1061,21 @@ def pdf_musica(mid):
     m['cifra_tradicional'] = json.loads(m['cifra_json'])
     m['tabela'] = json.loads(m['tabela_json'])
 
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib import colors
-    from reportlab.lib.units import cm
-    from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable)
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.enums import TA_CENTER
-    import tempfile
-
-    tmp = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
-    output_path = tmp.name; tmp.close()
-
-    styles = getSampleStyleSheet()
-    GOLD = colors.HexColor('#d4a853'); DARK = colors.HexColor('#1a1815')
-    MUTED = colors.HexColor('#757067'); GREY_LINE = colors.HexColor('#e8e5df')
-    GOLD_LIGHT = colors.HexColor('#fbf8f1')
-
-    titulo_st  = ParagraphStyle('T',  parent=styles['Normal'], fontSize=20, fontName='Helvetica-Bold', textColor=DARK, spaceAfter=8, leading=26)
-    artista_st = ParagraphStyle('A',  parent=styles['Normal'], fontSize=11, fontName='Helvetica', textColor=MUTED, spaceAfter=16, leading=14)
-    secao_st   = ParagraphStyle('S',  parent=styles['Normal'], fontSize=9,  fontName='Helvetica-Bold', textColor=GOLD, spaceBefore=10, spaceAfter=4, leading=12, keepWithNext=1)
-    CHORD      = colors.HexColor('#8a6414')
-    letra_st   = ParagraphStyle('L',  parent=styles['Normal'], fontSize=10, fontName='Helvetica', textColor=DARK, spaceAfter=4, leading=14)
-    tab_sec_st = ParagraphStyle('TS', parent=styles['Normal'], fontSize=10, fontName='Helvetica-Bold', textColor=DARK, alignment=TA_CENTER, spaceBefore=12, spaceAfter=8, keepWithNext=1)
-
-    doc = SimpleDocTemplate(output_path, pagesize=A4,
-        rightMargin=2*cm, leftMargin=2*cm, topMargin=2.5*cm, bottomMargin=2*cm)
-    story = []
-    story.append(Paragraph(pdf_txt(m['titulo']), titulo_st))
-    story.append(Paragraph(f"{pdf_txt(m['artista'])} &nbsp; • &nbsp; Tom: <b><font color='#d4a853'>{pdf_txt(m['tom'])}</font></b>", artista_st))
-    story.append(HRFlowable(width="100%", thickness=0.5, color=GREY_LINE, spaceAfter=12))
-
-    if modo != 'tabela' and m['cifra_tradicional']:
-        story.extend(cifra_flowables(m['cifra_tradicional'], secao_st, letra_st, CHORD))
-        if modo == 'completo' and m['tabela']:
-            story.append(Spacer(1, 0.5*cm))
-            story.append(HRFlowable(width="100%", thickness=0.5, color=GREY_LINE, spaceAfter=12))
-
-    if modo != 'cifra' and m['tabela']:
-        story.extend(grade_flowables(m['tabela'], tab_sec_st,
-            {'linha': GREY_LINE, 'texto': DARK, 'fundo': colors.white, 'fundo_alt': GOLD_LIGHT}))
-
-    doc.build(story)
-    nome_arquivo = f"{sanitizar_pdf(m['titulo']).replace(' ','_')}_{modo}.pdf"
-    return send_file(output_path, as_attachment=True, download_name=nome_arquivo, mimetype='application/pdf')
+    buf, nome_arquivo = gerar_pdf_musica(m, modo=modo)
+    return send_file(buf, as_attachment=True, download_name=nome_arquivo, mimetype='application/pdf')
 
 # ─── Stats ─────────────────────────────────────────────────────────────────────
 @app.route('/api/stats', methods=['GET'])
 def get_stats():
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) as total FROM musicas")
-            total = cur.fetchone()['total']
-            cur.execute("SELECT COUNT(*) as total FROM musicas WHERE favorito = TRUE")
-            favoritas = cur.fetchone()['total']
+            cur.execute("""
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(CASE WHEN favorito THEN 1 ELSE 0 END), 0) AS favoritas,
+                       COALESCE(SUM(duracao_min), 0) AS duracao
+                FROM musicas
+            """)
+            resumo = cur.fetchone()
             cur.execute("SELECT COUNT(*) as total FROM repertorios")
             total_reps = cur.fetchone()['total']
             cur.execute("SELECT artista, COUNT(*) as n FROM musicas GROUP BY artista ORDER BY n DESC LIMIT 5")
@@ -1463,16 +1088,14 @@ def get_stats():
                 for t in json.loads(row['tags'] or '[]'):
                     tag_count[t] = tag_count.get(t, 0) + 1
             top_tags = sorted(tag_count.items(), key=lambda x: -x[1])[:10]
-            cur.execute("SELECT SUM(duracao_min) as total FROM musicas WHERE duracao_min IS NOT NULL")
-            dur = cur.fetchone()['total']
     return jsonify({
-        'total_musicas': total,
-        'total_favoritas': favoritas,
+        'total_musicas': resumo['total'],
+        'total_favoritas': int(resumo['favoritas'] or 0),
         'total_repertorios': total_reps,
         'top_artistas': top_artistas,
         'por_tom': por_tom,
         'top_tags': [{'tag': t, 'n': n} for t, n in top_tags],
-        'duracao_total_min': float(dur) if dur else 0,
+        'duracao_total_min': float(resumo['duracao'] or 0),
     })
 
 # ─── Backup export / import ────────────────────────────────────────────────────
@@ -1486,12 +1109,12 @@ def montar_backup(cur):
         m['tags'] = json.loads(m.get('tags') or '[]')
         musicas.append(m)
     cur.execute("SELECT * FROM repertorios ORDER BY nome")
-    reps = []
-    for r in cur.fetchall():
-        rep = dict(r)
-        cur.execute("SELECT musica_id, posicao FROM repertorio_musicas WHERE repertorio_id=%s ORDER BY posicao", (r['id'],))
-        rep['musicas_ids'] = [row['musica_id'] for row in cur.fetchall()]
-        reps.append(rep)
+    reps_rows = cur.fetchall()
+    cur.execute("SELECT repertorio_id, musica_id FROM repertorio_musicas ORDER BY repertorio_id, posicao")
+    por_rep = {}
+    for row in cur.fetchall():
+        por_rep.setdefault(row['repertorio_id'], []).append(row['musica_id'])
+    reps = [{**dict(r), 'musicas_ids': por_rep.get(r['id'], [])} for r in reps_rows]
     return {'musicas': musicas, 'repertorios': reps, 'exportado_em': now_iso()}
 
 BACKUPS_MANTIDOS = 15

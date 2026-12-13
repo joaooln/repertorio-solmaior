@@ -212,3 +212,40 @@ def test_erro_interno_nao_vaza_detalhe_na_mensagem(cliente, monkeypatch):
     corpo = r.get_json()
     assert r.status_code == 500 and 'xyz' not in corpo['erro'] and 'xyz' in corpo['detalhe']
     assert cliente.get('/rota/que/nao/existe').status_code == 404
+
+
+def test_repertorio_retorna_duracao_e_bpm_e_duplica(cliente, criar):
+    a = criar('Primeira', bpm=100, duracao_min=3.5)
+    b = criar('Segunda', bpm=120, duracao_min=4.0)
+    rid = repertorio(cliente, nome='Pagode de Sábado', musicas=[a, b])
+    rep = next(r for r in cliente.get('/api/repertorios').get_json() if r['id'] == rid)
+    assert [m['duracao_min'] for m in rep['musicas']] == [3.5, 4.0]
+    assert [m['bpm'] for m in rep['musicas']] == [100, 120]
+
+    assert cliente.post(f'/api/repertorios/{rid}/duplicar', json={}).status_code == 401
+    dup = cliente.post(f'/api/repertorios/{rid}/duplicar', json={}, headers=ADMIN)
+    assert dup.status_code == 200
+    novo_id = dup.get_json()['id']
+    assert dup.get_json()['nome'] == 'Pagode de Sábado (cópia)'
+    assert musicas_do_rep(cliente, novo_id) == [a, b]
+    assert cliente.post('/api/repertorios/inexistente/duplicar', json={}, headers=ADMIN).status_code == 404
+
+
+def test_importar_bloqueia_urls_locais_ou_invalidas(cliente):
+    for ruim in ('file:///etc/passwd', 'http://127.0.0.1/admin', 'http://localhost:5000', 'http://169.254.169.254/latest'):
+        r = cliente.post('/api/musicas/importar', json={'url': ruim}, headers=ADMIN)
+        assert r.status_code == 400
+
+
+def test_pdf_setlist_e_musica_com_notas_em_memoria(cliente, criar):
+    mid = criar('Samba Bom', bpm=96, duracao_min=3.5, notas='Entrar na virada do surdo', cifra_tradicional=CIFRA)
+    r_m = cliente.get(f'/api/musicas/{mid}/pdf?modo=cifra')
+    assert r_m.status_code == 200 and r_m.data.startswith(b'%PDF')
+    txt_m = ''.join(p.extract_text() for p in PdfReader(io.BytesIO(r_m.data)).pages)
+    assert 'Entrar na virada do surdo' in txt_m
+
+    rid = repertorio(cliente, nome='Roda de Samba', musicas=[mid])
+    r_s = cliente.get(f'/api/repertorios/{rid}/pdf?modo=setlist')
+    assert r_s.status_code == 200 and r_s.data.startswith(b'%PDF')
+    txt_s = ''.join(p.extract_text() for p in PdfReader(io.BytesIO(r_s.data)).pages)
+    assert '96 bpm' in txt_s and '4min' in txt_s

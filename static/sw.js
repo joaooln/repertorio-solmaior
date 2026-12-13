@@ -2,13 +2,18 @@
 // Service Worker — Repertório Sol Maior
 // Cache de assets estáticos para carregamento offline do shell
 // ══════════════════════════════════════════════════════════════════════
-const CACHE_NAME    = 'solmaior-shell-v34';
+const CACHE_NAME    = 'solmaior-shell-v35';
 const SHELL_ASSETS  = [
   '/',
   '/static/app.js',
+  '/static/chords.js',
+  '/static/cavaquinho.js',
   '/static/idb.js',
   '/static/style.css',
   '/static/favicon.svg',
+  '/static/icon-180.png',
+  '/static/icon-192.png',
+  '/static/icon-512.png',
   '/static/manifest.json',
   'https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,400;1,9..144,500&family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap',
 ];

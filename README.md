@@ -50,19 +50,23 @@ Acesse em `http://localhost:5000`.
 
 ```
 solmaior/
-├── app.py                ← Backend Flask + PostgreSQL
+├── app.py                ← Backend Flask + PostgreSQL (rotas e DB)
+├── cifra_utils.py        ← Limpeza, transposição (bemóis/sustenidos) e parser Moises
+├── pdf_gen.py            ← Geração de PDFs em memória (ReportLab)
 ├── start.py              ← Script de inicialização automática
 ├── requirements.txt      ← Dependências Python
 ├── vercel.json           ← Configuração de deploy (Vercel)
 ├── Procfile              ← Configuração Gunicorn
 ├── templates/
-│   └── index.html        ← Shell da aplicação (PWA)
+│   └── index.html        ← Shell da aplicação (PWA + ícones iOS)
 └── static/
-    ├── app.js            ← Lógica do frontend
+    ├── chords.js         ← Reconhecimento, transposição e renderização de cifras
+    ├── cavaquinho.js     ← Diagramas de acordes de cavaquinho (D-G-B-D)
+    ├── app.js            ← UI, modo palco, pedal, metrônomo e sync offline
     ├── idb.js            ← Wrapper IndexedDB (cache offline)
     ├── sw.js             ← Service Worker
     ├── manifest.json     ← Manifesto PWA (instalável)
-    └── style.css         ← Estilos
+    └── style.css         ← Estilos (temas escuros e claro "Palco ao Sol")
 ```
 
 ---
@@ -93,11 +97,12 @@ solmaior/
 
 | Função | Descrição |
 |--------|-----------|
-| **Criar e editar** | Monte quantos repertórios quiser (um por evento, por exemplo) |
-| **Reordenar** | Arraste as músicas para definir a ordem do show |
+| **Criar, editar e duplicar** | Monte quantos repertórios quiser e duplique setlists anteriores em 1 clique |
+| **Reordenar** | Arraste as músicas (desktop ou toque no celular) ou use as setas para definir a ordem do show |
+| **Filtros ao montar** | Busque por texto e filtre por tom ou estilo direto dentro do modal do repertório |
 | **Duração estimada** | Soma automática do tempo de todas as músicas do repertório |
 | **QR Code** | Gera uma imagem PNG com a lista completa para compartilhar |
-| **PDF do repertório** | Quatro modos: Completo, Só Cifras, Só Grade e Lista de Palco |
+| **PDF do repertório** | Quatro modos: Completo, Só Cifras, Só Grade e Lista de Palco (gerados em memória) |
 
 ### Modo Apresentação
 
@@ -105,14 +110,19 @@ Aberto a partir de qualquer música, ocupa a tela toda com fonte grande — idea
 
 - **Auto-scroll** ajustável por velocidade (barra de range); para sozinho no fim da música
 - **Fonte e velocidade lembradas por música** (guardadas no aparelho)
-- **Metrônomo integrado** com clique sonoro (Web Audio API) e indicador visual pulsante
+- **Notas de performance** exibidas em banner discreto no topo da cifra quando preenchidas
+- **Diagrama de cavaquinho (D–G–B–D):** toque em qualquer acorde na cifra ou na grade para ver a digitação no braço
+- **Transposição ao vivo com bemóis:** transpõe semitons respeitando bemóis (`Bb`, `Eb`, `Dm`, `F`...) com botão `💾` para salvar o novo tom na biblioteca
+- **Tema claro "Palco ao Sol":** alternância rápida (`☀️/🌙`) para leitura ao ar livre
+- **Metrônomo integrado de precisão (Web Audio API):** compassos **2/4** (samba/choro/forró), **3/4** e **4/4**, ajuste de BPM e **Tap Tempo**
 - **Tela sempre acesa** enquanto o modo está aberto
-- **Controles por teclado:** Espaço = play/pause scroll · ↑↓ = scroll manual · Esc = fechar
+- **Controles por teclado:** Espaço = play/pause scroll · ↑↓ = scroll manual · `+`/`-` = transpor · `[`/`]` = fonte · `M` = metrônomo · `G` = letra/grade · `D` = pedal · Esc = fechar
 
 ### Modo Palco (Repertório)
 
 Botão **▶ Palco** em cada repertório abre o Modo Apresentação na primeira música e adiciona uma navegação **◀ N/Total ▶** na barra superior para pular entre as músicas do show sem sair da tela cheia.
 
+- **Troca instantânea sem perder foco:** músicas do repertório ficam pré-carregadas em memória e o overlay é reutilizado, mantendo o pedal Bluetooth funcionando entre músicas no iPhone
 - **Próxima música** aparece no fim de cada cifra; um toque abre
 - **Celular:** deslize para a esquerda/direita para trocar de música
 - **Pedal Bluetooth (passador de páginas, ex.: M-Vave Turner):** ligue o **modo pedal** (🦶 ou tecla D). O pedal direito rola uma tela e, no fim da cifra, abre a próxima música; o esquerdo volta. Funciona em qualquer modo de teclas do pedal (↑/↓, ←/→ ou PageUp/PageDown). Sem o modo pedal, PageDown rola e ←/→ trocam de música
@@ -185,4 +195,8 @@ Se uma música com a mesma URL já existir na biblioteca, o app pergunta se dese
 | Variável | Obrigatória | Para quê |
 |----------|-------------|----------|
 | `DATABASE_URL` | sim | String de conexão PostgreSQL (Supabase) — SSL é forçado |
+| `ADMIN_PASSWORD` | recomendado | Senha exigida nas rotas de escrita (`POST`/`PUT`/`DELETE`). Sem ela, usa fallback padrão com aviso no log |
 | `GEMINI_API_KEY` | só para importar via link | Chave do Google AI Studio para a extração de cifras |
+| `CHORD_DETECTOR_URL` | opcional | URL do microserviço BTC (`chord_service/`) para detecção de acordes no YouTube |
+| `JINA_API_KEY` | opcional | Chave do Jina Reader para limites maiores no fallback de scraping |
+| `SUPABASE_REGION` | opcional | Região do pooler IPv4 do Supabase (padrão: `us-west-2`) |

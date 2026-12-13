@@ -1,28 +1,5 @@
-function removeAccents(str) {
-  if (!str) return '';
-  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-}
-
-function escHtml(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-function escAttr(s) {
-  return escHtml(s).replace(/"/g, '&quot;');
-}
-// Texto do usuário como argumento de função dentro de onclick="..."
-function jsArg(s) {
-  return escAttr(JSON.stringify(String(s ?? '')));
-}
-
-const CHORD_TOKEN_RE = /^[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|º|°|\+|(?<=[#b])o)?(?:[0-9]{1,2}|M|[#b+-][0-9]{1,2}|sus[0-9]?|add[0-9]{1,2}|dim|\([^)]*\))*(?:\/[A-G][#b]?)?\.?$/;
-
-const REPETE_RE = /^\(?(?:x(\d+)|(\d+)x)\)?$/i;
-
-function isChordLine(linha) {
-  const tokens = linha.trim().split(/\s+/);
-  return tokens[0] !== '' && tokens.every(t =>
-    CHORD_TOKEN_RE.test(t) || ['|', '%', '-'].includes(t) || REPETE_RE.test(t));
-}
+// Utilitários musicais (CHORD_TOKEN_RE, transposição, parse/render de cifras) ficam em static/chords.js
+// Diagramas de cavaquinho ficam em static/cavaquinho.js
 
 // ══════════════════════════════════════════════════════════════════════
 // OFFLINE / SYNC
@@ -81,7 +58,7 @@ async function syncPendingWrites() {
       let r = await fetch(item.url, opts);
       if (r.status === 401) {
         localStorage.removeItem('adminPassword');
-        const pw = prompt('Senha de administrador necessária para sincronizar alterações pendentes:');
+        const pw = await pedirSenhaAdmin('Senha de administrador necessária para sincronizar alterações pendentes:');
         if (pw) {
           localStorage.setItem('adminPassword', pw);
           opts.headers['X-Admin-Password'] = pw;
@@ -113,7 +90,8 @@ async function syncPendingWrites() {
   }
 
   // Atualiza a página com dados frescos do servidor
-  if (currentPage === 'musicas') renderMusicas();
+  invalidarCacheMusicasMem();
+  if (currentPage === 'musicas') renderMusicas(true);
   else if (currentPage === 'repertorios') renderRepertorios();
   } finally {
     _isSyncing = false;
@@ -129,13 +107,27 @@ function descreverPendente(item) {
 
 // Enfileira uma escrita para sync posterior
 async function enqueueWrite(method, url, body) {
+  const all = await idbGetAll('pending');
   // Coalesce: PUT pendente para a mesma URL é somado ao novo (campos novos vencem, os outros ficam)
   if (method === 'PUT') {
-    const all = await idbGetAll('pending');
     const dup = all.find(i => i.method === 'PUT' && i.url === url);
     if (dup) {
       body = { ...dup.body, ...body };
       await idbDelete('pending', dup.qid);
+    }
+  } else if (method === 'DELETE') {
+    const idMatch = url.match(/^\/api\/(musicas|repertorios)\/([^/]+)$/);
+    for (const p of all) {
+      if (p.url === url && p.method === 'PUT') await idbDelete('pending', p.qid);
+    }
+    if (idMatch) {
+      const postUrl = `/api/${idMatch[1]}`;
+      const criadoOffline = all.find(i => i.method === 'POST' && i.url === postUrl && i.body?.id === idMatch[2]);
+      if (criadoOffline) {
+        await idbDelete('pending', criadoOffline.qid);
+        await refreshPendingBadge();
+        return;
+      }
     }
   }
   await idbAdd('pending', { method, url, body, ts: Date.now() });
@@ -143,7 +135,7 @@ async function enqueueWrite(method, url, body) {
 }
 
 // ══════════════════════════════════════════════════════════════════════
-// API — offline-aware
+// API — offline-aware + modal de senha mascarado
 // ══════════════════════════════════════════════════════════════════════
 const CACHEABLE = ['/api/musicas', '/api/repertorios', '/api/stats'];
 
@@ -151,9 +143,60 @@ function isCacheable(url) {
   return CACHEABLE.some(p => url === p || url.startsWith(p + '?') || url.startsWith(p + '/'));
 }
 
-function checkOfflineAuth() {
+function normalizarMusicaLocal(m) {
+  if (!m) return m;
+  let tags = m.tags;
+  if (typeof tags === 'string') {
+    try { tags = JSON.parse(tags || '[]'); } catch { tags = []; }
+  }
+  return { ...m, tags: Array.isArray(tags) ? tags : [] };
+}
+
+function pedirSenhaAdmin(mensagem) {
+  if (typeof document === 'undefined' || !document.body || typeof document.body.insertAdjacentHTML !== 'function') {
+    return Promise.resolve(typeof prompt === 'function' ? prompt(mensagem) : null);
+  }
+  return new Promise(resolve => {
+    document.getElementById('pw-modal-root')?.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+      <div class="overlay pw-overlay" id="pw-modal-root">
+        <div class="modal modal-sm" role="dialog" aria-modal="true">
+          <div class="modal-header">
+            <h3 class="modal-title">🔒 Senha de Administrador</h3>
+            <button class="close-btn" id="pw-close-btn" type="button">×</button>
+          </div>
+          <p style="color:var(--text-dim);font-size:14px;margin-bottom:16px">${escHtml(mensagem)}</p>
+          <div class="form-group">
+            <input id="admin-pw-input" type="password" autocomplete="current-password" placeholder="Digite a senha...">
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" id="pw-cancel-btn" type="button">Cancelar</button>
+            <button class="btn btn-primary" id="pw-ok-btn" type="button">Confirmar</button>
+          </div>
+        </div>
+      </div>`);
+    const root = document.getElementById('pw-modal-root');
+    const inp = document.getElementById('admin-pw-input');
+    const concluir = val => {
+      root?.remove();
+      if (typeof garantirFocoPedal === 'function' && document.getElementById('ap-root')) garantirFocoPedal();
+      resolve(val || null);
+    };
+    document.getElementById('pw-ok-btn').onclick = () => concluir(inp.value);
+    document.getElementById('pw-cancel-btn').onclick = () => concluir(null);
+    document.getElementById('pw-close-btn').onclick = () => concluir(null);
+    root.addEventListener('click', e => { if (e.target === root) concluir(null); });
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); concluir(inp.value); }
+      else if (e.key === 'Escape') { e.stopPropagation(); concluir(null); }
+    });
+    inp.focus();
+  });
+}
+
+async function checkOfflineAuth() {
   if (!localStorage.getItem('adminPassword')) {
-    const pw = prompt('Senha de administrador necessária para realizar alterações:');
+    const pw = await pedirSenhaAdmin('Senha de administrador necessária para realizar alterações:');
     if (!pw) throw new Error('Senha de administrador não fornecida');
     localStorage.setItem('adminPassword', pw);
   }
@@ -162,7 +205,7 @@ function checkOfflineAuth() {
 async function fetchWithAuth(url, method, bodyObj) {
   let pw = localStorage.getItem('adminPassword');
   if (!pw) {
-    pw = prompt('Senha de administrador necessária para realizar alterações:');
+    pw = await pedirSenhaAdmin('Senha de administrador necessária para realizar alterações:');
     if (!pw) {
       return {
         ok: false,
@@ -185,7 +228,7 @@ async function fetchWithAuth(url, method, bodyObj) {
   let r = await fetch(url, opts);
   if (r.status === 401) {
     localStorage.removeItem('adminPassword');
-    const newPw = prompt('Senha de administrador incorreta. Digite novamente:');
+    const newPw = await pedirSenhaAdmin('Senha de administrador incorreta. Digite novamente:');
     if (newPw) {
       localStorage.setItem('adminPassword', newPw);
       opts.headers['X-Admin-Password'] = newPw;
@@ -201,40 +244,189 @@ async function fetchWithAuth(url, method, bodyObj) {
   return r;
 }
 
+async function _postOffline(url, d) {
+  await checkOfflineAuth();
+  if (url.includes('/importar')) throw new Error('Importação requer conexão com a internet');
+
+  if (url === '/api/musicas' || url === '/api/repertorios') {
+    const clientId = d.id || crypto.randomUUID().slice(0, 8);
+    d.id = clientId;
+
+    if (url === '/api/musicas') {
+      const tagsArr = Array.isArray(d.tags) ? d.tags : [];
+      const newSong = {
+        id: clientId,
+        titulo: d.titulo,
+        artista: d.artista,
+        tom: d.tom || 'C',
+        tom_original: d.tom_original || d.tom || 'C',
+        cifra_json: JSON.stringify(d.cifra_tradicional || []),
+        tabela_json: JSON.stringify(d.tabela || []),
+        tags: tagsArr,
+        cifra_tradicional: d.cifra_tradicional || [],
+        tabela: d.tabela || [],
+        bpm: d.bpm ?? null,
+        duracao_min: d.duracao_min ?? null,
+        notas: d.notas || '',
+        favorito: !!d.favorito,
+        criado_em: new Date().toISOString(),
+        atualizado_em: new Date().toISOString()
+      };
+
+      let listCache = await idbGet('api_cache', '/api/musicas');
+      if (!listCache) listCache = { data: [], ts: Date.now() };
+      listCache.data.push(newSong);
+      await idbPut('api_cache', '/api/musicas', listCache);
+      await idbPut('api_cache', `/api/musicas/${clientId}`, { data: newSong, ts: Date.now() });
+    } else {
+      const newRep = {
+        id: clientId,
+        nome: d.nome,
+        musicas: [],
+        criado_em: new Date().toISOString(),
+        atualizado_em: new Date().toISOString()
+      };
+      let listCache = await idbGet('api_cache', '/api/repertorios');
+      if (!listCache) listCache = { data: [], ts: Date.now() };
+      listCache.data.push(newRep);
+      await idbPut('api_cache', '/api/repertorios', listCache);
+      await idbPut('api_cache', `/api/repertorios/${clientId}`, { data: newRep, ts: Date.now() });
+    }
+
+    await enqueueWrite('POST', url, d);
+    invalidarCacheMusicasMem();
+    return { ok: true, id: clientId, offline: true };
+  }
+
+  const dupMatch = url.match(/^\/api\/repertorios\/([^/]+)\/duplicar$/);
+  if (dupMatch) {
+    const clientId = d?.id || crypto.randomUUID().slice(0, 8);
+    const body = { ...(d || {}), id: clientId };
+    let rListCache = await idbGet('api_cache', '/api/repertorios');
+    if (rListCache && rListCache.data) {
+      const orig = rListCache.data.find(r => r.id === dupMatch[1]);
+      if (orig) {
+        const novoNome = body.nome || `${orig.nome} (cópia)`;
+        body.nome = novoNome;
+        const clone = { ...orig, id: clientId, nome: novoNome, musicas: [...(orig.musicas || [])], criado_em: new Date().toISOString(), atualizado_em: new Date().toISOString() };
+        rListCache.data.push(clone);
+        await idbPut('api_cache', '/api/repertorios', rListCache);
+      }
+    }
+    await enqueueWrite('POST', url, body);
+    return { ok: true, id: clientId, offline: true };
+  }
+
+  await enqueueWrite('POST', url, d);
+  return { ok: true, offline: true };
+}
+
+async function _putOffline(url, d) {
+  await checkOfflineAuth();
+  const mListCache = await idbGet('api_cache', '/api/musicas');
+  if (mListCache) {
+    const idMatch = url.match(/\/api\/musicas\/([^/]+)$/);
+    if (idMatch) {
+      const patch = { ...d };
+      if (d.cifra_tradicional) patch.cifra_json = JSON.stringify(d.cifra_tradicional);
+      if (d.tabela) patch.tabela_json = JSON.stringify(d.tabela);
+      mListCache.data = mListCache.data.map(m => m.id === idMatch[1] ? normalizarMusicaLocal({ ...m, ...patch }) : m);
+      await idbPut('api_cache', '/api/musicas', mListCache);
+
+      const detailCache = await idbGet('api_cache', url);
+      if (detailCache) {
+        detailCache.data = normalizarMusicaLocal({ ...detailCache.data, ...patch });
+        await idbPut('api_cache', url, detailCache);
+      }
+    }
+  }
+
+  const rListCache = await idbGet('api_cache', '/api/repertorios');
+  if (rListCache) {
+    const idMatch = url.match(/\/api\/repertorios\/([^/]+)$/);
+    if (idMatch) {
+      let resolvedSongs = [];
+      if (d.musicas && mListCache && mListCache.data) {
+        resolvedSongs = d.musicas.map(id => mListCache.data.find(m => m.id === id)).filter(Boolean);
+      }
+      rListCache.data = rListCache.data.map(r => {
+        if (r.id === idMatch[1]) {
+          const updated = { ...r };
+          if (d.nome !== undefined) updated.nome = d.nome;
+          if (d.musicas !== undefined) updated.musicas = resolvedSongs;
+          return updated;
+        }
+        return r;
+      });
+      await idbPut('api_cache', '/api/repertorios', rListCache);
+    }
+  }
+
+  await enqueueWrite('PUT', url, d);
+  invalidarCacheMusicasMem();
+  return { ok: true, offline: true };
+}
+
+async function _delOffline(url) {
+  await checkOfflineAuth();
+  const mListCache = await idbGet('api_cache', '/api/musicas');
+  if (mListCache) {
+    const idMatch = url.match(/\/api\/musicas\/([^/]+)$/);
+    if (idMatch) {
+      mListCache.data = mListCache.data.filter(m => m.id !== idMatch[1]);
+      await idbPut('api_cache', '/api/musicas', mListCache);
+      await idbDelete('api_cache', url);
+    }
+  }
+
+  const rListCache = await idbGet('api_cache', '/api/repertorios');
+  if (rListCache) {
+    const idMatch = url.match(/\/api\/repertorios\/([^/]+)$/);
+    if (idMatch) {
+      rListCache.data = rListCache.data.filter(r => r.id !== idMatch[1]);
+      await idbPut('api_cache', '/api/repertorios', rListCache);
+      await idbDelete('api_cache', url);
+    }
+  }
+
+  await enqueueWrite('DELETE', url, null);
+  invalidarCacheMusicasMem();
+  return { ok: true, offline: true };
+}
+
 const api = {
   async get(url) {
     try {
       const r = await fetch(url);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const data = await r.json();
+      let data = await r.json();
+      if (url === '/api/musicas' && Array.isArray(data)) data = data.map(normalizarMusicaLocal);
       if (isCacheable(url)) await idbPut('api_cache', url, { data, ts: Date.now() });
       return data;
     } catch (e) {
-      // offline ou erro de rede: tenta cache para a URL exata
       const cached = await idbGet('api_cache', url);
-      if (cached) return cached.data;
+      if (cached) {
+        if (url === '/api/musicas' && Array.isArray(cached.data)) return cached.data.map(normalizarMusicaLocal);
+        return cached.data;
+      }
 
-      // Fallback especial para filtragem e buscas locais de músicas
       if (url.startsWith('/api/musicas')) {
         const idMatch = url.match(/^\/api\/musicas\/([^/?]+)$/);
         if (idMatch) {
-          // Se for rota de detalhe /api/musicas/:id
           const list = await idbGet('api_cache', '/api/musicas');
           if (list) {
             const found = list.data.find(m => m.id === idMatch[1]);
             if (found) {
-              found.cifra_tradicional = found.cifra_tradicional || JSON.parse(found.cifra_json || '[]');
-              found.tabela = found.tabela || JSON.parse(found.tabela_json || '[]');
-              return found;
+              const norm = normalizarMusicaLocal(found);
+              norm.cifra_tradicional = norm.cifra_tradicional || JSON.parse(norm.cifra_json || '[]');
+              norm.tabela = norm.tabela || JSON.parse(norm.tabela_json || '[]');
+              return norm;
             }
           }
         } else {
-          // Se for rota de lista com ou sem filtros (/api/musicas ou /api/musicas?...)
           const listCache = await idbGet('api_cache', '/api/musicas');
           if (listCache && listCache.data) {
-            let list = [...listCache.data];
-            
-            // Tratamento de URLs relativas para extrair os parâmetros de query
+            let list = listCache.data.map(normalizarMusicaLocal);
             const urlObj = new URL(url, window.location.origin);
             const q = urlObj.searchParams.get('q');
             const favorito = urlObj.searchParams.get('favorito');
@@ -243,21 +435,15 @@ const api = {
 
             if (q) {
               const query = removeAccents(q).toLowerCase();
-              list = list.filter(m => 
+              list = list.filter(m =>
                 removeAccents(m.titulo || '').toLowerCase().includes(query) ||
                 removeAccents(m.artista || '').toLowerCase().includes(query) ||
                 removeAccents(m.tom || '').toLowerCase().includes(query)
               );
             }
-            if (favorito === '1') {
-              list = list.filter(m => m.favorito);
-            }
-            if (tom) {
-              list = list.filter(m => m.tom === tom);
-            }
-            if (tag) {
-              list = list.filter(m => (m.tags || []).includes(tag));
-            }
+            if (favorito === '1') list = list.filter(m => m.favorito);
+            if (tom) list = list.filter(m => m.tom === tom);
+            if (tag) list = list.filter(m => (m.tags || []).includes(tag));
 
             list.sort((a, b) => (a.titulo || '').localeCompare(b.titulo || '', 'pt-BR'));
             return list;
@@ -269,156 +455,52 @@ const api = {
   },
 
   async post(url, d) {
-    if (!navigator.onLine) {
-      checkOfflineAuth();
-      if (url.includes('/importar')) throw new Error('Importação requer conexão com a internet');
-      
-      if (url === '/api/musicas' || url === '/api/repertorios') {
-        const clientId = crypto.randomUUID().slice(0, 8);
-        d.id = clientId;
-        
-        if (url === '/api/musicas') {
-          const newSong = {
-            id: clientId,
-            titulo: d.titulo,
-            artista: d.artista,
-            tom: d.tom || 'C',
-            tom_original: d.tom_original || d.tom || 'C',
-            cifra_json: JSON.stringify(d.cifra_tradicional || []),
-            tabela_json: JSON.stringify(d.tabela || []),
-            tags: JSON.stringify(d.tags || []),
-            cifra_tradicional: d.cifra_tradicional || [],
-            tabela: d.tabela || [],
-            favorito: d.favorito || false,
-            criado_em: new Date().toISOString(),
-            atualizado_em: new Date().toISOString()
-          };
-          
-          let listCache = await idbGet('api_cache', '/api/musicas');
-          if (!listCache) {
-            listCache = { data: [], ts: Date.now() };
-          }
-          listCache.data.push(newSong);
-          await idbPut('api_cache', '/api/musicas', listCache);
-          await idbPut('api_cache', `/api/musicas/${clientId}`, { data: newSong, ts: Date.now() });
-        } else {
-          const newRep = {
-            id: clientId,
-            nome: d.nome,
-            musicas: [],
-            criado_em: new Date().toISOString(),
-            atualizado_em: new Date().toISOString()
-          };
-          
-          let listCache = await idbGet('api_cache', '/api/repertorios');
-          if (!listCache) {
-            listCache = { data: [], ts: Date.now() };
-          }
-          listCache.data.push(newRep);
-          await idbPut('api_cache', '/api/repertorios', listCache);
-          await idbPut('api_cache', `/api/repertorios/${clientId}`, { data: newRep, ts: Date.now() });
-        }
-        
-        await enqueueWrite('POST', url, d);
-        return { ok: true, id: clientId, offline: true };
+    if (!navigator.onLine) return _postOffline(url, d);
+    try {
+      const r = await fetchWithAuth(url, 'POST', d);
+      if (!r.ok) {
+        const errData = await r.json().catch(() => ({}));
+        return { erro: errData.erro || `Erro HTTP ${r.status}` };
       }
-      
-      await enqueueWrite('POST', url, d);
-      return { ok: true, offline: true };
+      invalidarCacheMusicasMem();
+      return r.json();
+    } catch (e) {
+      // Rede instável (navigator.onLine true, mas fetch falhou): cai no fluxo offline
+      if (!url.includes('/importar') && !url.includes('/limpar') && !url.includes('/restaurar') && !url.includes('/juntar')) {
+        return _postOffline(url, d);
+      }
+      throw e;
     }
-    const r = await fetchWithAuth(url, 'POST', d);
-    if (!r.ok) {
-      const errData = await r.json().catch(() => ({}));
-      return { erro: errData.erro || `Erro HTTP ${r.status}` };
-    }
-    return r.json();
   },
 
   async put(url, d) {
-    if (!navigator.onLine) {
-      checkOfflineAuth();
-      // Atualiza o cache local imediatamente
-      const mListCache = await idbGet('api_cache', '/api/musicas');
-      if (mListCache) {
-        const idMatch = url.match(/\/api\/musicas\/([^/]+)$/);
-        if (idMatch) {
-          mListCache.data = mListCache.data.map(m => m.id === idMatch[1] ? {...m, ...d} : m);
-          await idbPut('api_cache', '/api/musicas', mListCache);
-          
-          const detailCache = await idbGet('api_cache', url);
-          if (detailCache) {
-            detailCache.data = {...detailCache.data, ...d};
-            await idbPut('api_cache', url, detailCache);
-          }
-        }
+    if (!navigator.onLine) return _putOffline(url, d);
+    try {
+      const r = await fetchWithAuth(url, 'PUT', d);
+      if (!r.ok) {
+        const errData = await r.json().catch(() => ({}));
+        return { erro: errData.erro || `Erro HTTP ${r.status}` };
       }
-      
-      const rListCache = await idbGet('api_cache', '/api/repertorios');
-      if (rListCache) {
-        const idMatch = url.match(/\/api\/repertorios\/([^/]+)$/);
-        if (idMatch) {
-          let resolvedSongs = [];
-          if (d.musicas && mListCache && mListCache.data) {
-            resolvedSongs = d.musicas.map(id => mListCache.data.find(m => m.id === id)).filter(Boolean);
-          }
-          
-          rListCache.data = rListCache.data.map(r => {
-            if (r.id === idMatch[1]) {
-              const updated = { ...r };
-              if (d.nome !== undefined) updated.nome = d.nome;
-              if (d.musicas !== undefined) updated.musicas = resolvedSongs;
-              return updated;
-            }
-            return r;
-          });
-          await idbPut('api_cache', '/api/repertorios', rListCache);
-        }
-      }
-      
-      await enqueueWrite('PUT', url, d);
-      return { ok: true, offline: true };
+      invalidarCacheMusicasMem();
+      return r.json();
+    } catch (e) {
+      return _putOffline(url, d);
     }
-    const r = await fetchWithAuth(url, 'PUT', d);
-    if (!r.ok) {
-      const errData = await r.json().catch(() => ({}));
-      return { erro: errData.erro || `Erro HTTP ${r.status}` };
-    }
-    return r.json();
   },
 
   async del(url) {
-    if (!navigator.onLine) {
-      checkOfflineAuth();
-      // Remover do cache local
-      const mListCache = await idbGet('api_cache', '/api/musicas');
-      if (mListCache) {
-        const idMatch = url.match(/\/api\/musicas\/([^/]+)$/);
-        if (idMatch) {
-          mListCache.data = mListCache.data.filter(m => m.id !== idMatch[1]);
-          await idbPut('api_cache', '/api/musicas', mListCache);
-          await idbDelete('api_cache', url);
-        }
+    if (!navigator.onLine) return _delOffline(url);
+    try {
+      const r = await fetchWithAuth(url, 'DELETE', null);
+      if (!r.ok) {
+        const errData = await r.json().catch(() => ({}));
+        return { erro: errData.erro || `Erro HTTP ${r.status}` };
       }
-      
-      const rListCache = await idbGet('api_cache', '/api/repertorios');
-      if (rListCache) {
-        const idMatch = url.match(/\/api\/repertorios\/([^/]+)$/);
-        if (idMatch) {
-          rListCache.data = rListCache.data.filter(r => r.id !== idMatch[1]);
-          await idbPut('api_cache', '/api/repertorios', rListCache);
-          await idbDelete('api_cache', url);
-        }
-      }
-      
-      await enqueueWrite('DELETE', url, null);
-      return { ok: true, offline: true };
+      invalidarCacheMusicasMem();
+      return r.json();
+    } catch (e) {
+      return _delOffline(url);
     }
-    const r = await fetchWithAuth(url, 'DELETE', null);
-    if (!r.ok) {
-      const errData = await r.json().catch(() => ({}));
-      return { erro: errData.erro || `Erro HTTP ${r.status}` };
-    }
-    return r.json();
   },
 };
 
@@ -517,40 +599,67 @@ let mFilter = '';
 let mFavOnly = false;
 let mTagFilter = '';
 let mTomFilter = '';
+let mSort = localStorage.getItem('sm-sort') || 'titulo';
 let allMusicas = [];
+let _musicasMem = null;
 let _searchTimer = null;
+
+function invalidarCacheMusicasMem() {
+  _musicasMem = null;
+}
+
+async function carregarMusicasMem(forcar = false) {
+  if (!forcar && Array.isArray(_musicasMem)) return _musicasMem;
+  const lista = await api.get('/api/musicas');
+  _musicasMem = Array.isArray(lista) ? lista.map(normalizarMusicaLocal) : [];
+  return _musicasMem;
+}
+
+function filtrarEOrdenarMusicas(lista, { q = '', favOnly = false, tom = '', tag = '', sort = 'titulo' } = {}) {
+  let res = lista.slice();
+  if (q) {
+    const qNorm = removeAccents(q).toLowerCase();
+    res = res.filter(m =>
+      removeAccents(m.titulo || '').toLowerCase().includes(qNorm) ||
+      removeAccents(m.artista || '').toLowerCase().includes(qNorm) ||
+      removeAccents(m.tom || '').toLowerCase().includes(qNorm)
+    );
+  }
+  if (favOnly) res = res.filter(m => m.favorito);
+  if (tom) res = res.filter(m => m.tom === tom);
+  if (tag) res = res.filter(m => (m.tags || []).includes(tag));
+
+  if (sort === 'artista') {
+    res.sort((a, b) => (a.artista || '').localeCompare(b.artista || '', 'pt-BR') || (a.titulo || '').localeCompare(b.titulo || '', 'pt-BR'));
+  } else if (sort === 'tom') {
+    res.sort((a, b) => (a.tom || '').localeCompare(b.tom || '', 'pt-BR') || (a.titulo || '').localeCompare(b.titulo || '', 'pt-BR'));
+  } else if (sort === 'recentes') {
+    res.sort((a, b) => (b.atualizado_em || '').localeCompare(a.atualizado_em || ''));
+  } else {
+    res.sort((a, b) => (a.titulo || '').localeCompare(b.titulo || '', 'pt-BR'));
+  }
+  return res;
+}
 
 function onSearchInput(val) {
   mFilter = val;
   clearTimeout(_searchTimer);
-  _searchTimer = setTimeout(renderMusicas, 300);
+  _searchTimer = setTimeout(() => renderMusicas(false), 60);
 }
 
-function buildMusicasUrl() {
-  const p = new URLSearchParams();
-  if(mFilter)    p.set('q', mFilter);
-  if(mFavOnly)   p.set('favorito', '1');
-  if(mTomFilter) p.set('tom', mTomFilter);
-  if(mTagFilter) p.set('tag', mTagFilter);
-  const s = p.toString();
-  return '/api/musicas' + (s ? '?' + s : '');
+function setMusicasSort(val) {
+  mSort = val;
+  localStorage.setItem('sm-sort', val);
+  renderMusicas(false);
 }
 
-async function renderMusicas() {
-  const url = buildMusicasUrl();
-  let allMusicas_, counts;
-  if (url === '/api/musicas') {
-    counts = await api.get('/api/musicas');
-    allMusicas_ = counts;
-  } else {
-    [allMusicas_, counts] = await Promise.all([
-      api.get(url),
-      api.get('/api/musicas'),
-    ]);
-  }
-  allMusicas = allMusicas_;
+async function renderMusicas(forcarReload = false) {
+  const counts = await carregarMusicasMem(forcarReload);
+  allMusicas = filtrarEOrdenarMusicas(counts, {
+    q: mFilter, favOnly: mFavOnly, tom: mTomFilter, tag: mTagFilter, sort: mSort
+  });
 
-  const allTags = [...new Set(counts.flatMap(m => m.tags||[]))].sort();
+  const allTags = [...new Set(counts.flatMap(m => m.tags || []))].sort();
   const favCount = counts.filter(m => m.favorito).length;
   const noFilter = !mFavOnly && !mTagFilter;
 
@@ -572,65 +681,32 @@ async function renderMusicas() {
       inputEl.value = mFilter;
     }
 
-    const selectEl = document.querySelector('.searchrow select');
+    const selectEl = document.getElementById('filter-tom');
     if (selectEl && selectEl.value !== mTomFilter) {
       selectEl.value = mTomFilter;
+    }
+
+    const sortEl = document.getElementById('filter-sort');
+    if (sortEl && sortEl.value !== mSort) {
+      sortEl.value = mSort;
     }
 
     const chiprowEl = document.querySelector('.chiprow');
     if (chiprowEl) {
       chiprowEl.innerHTML = `
-        <button class="chip ${noFilter?'on':''}" onclick="mFavOnly=false;mTagFilter='';renderMusicas()">Todas <span class="chip-count">${counts.length}</span></button>
-        <button class="chip ${mFavOnly?'on':''}" onclick="mFavOnly=!mFavOnly;mTagFilter='';renderMusicas()">★ Favoritas <span class="chip-count">${favCount}</span></button>
+        <button class="chip ${noFilter?'on':''}" onclick="mFavOnly=false;mTagFilter='';renderMusicas(false)">Todas <span class="chip-count">${counts.length}</span></button>
+        <button class="chip ${mFavOnly?'on':''}" onclick="mFavOnly=!mFavOnly;mTagFilter='';renderMusicas(false)">★ Favoritas <span class="chip-count">${favCount}</span></button>
         ${allTags.length ? `<span style="width:1px;height:16px;background:var(--line);margin:0 4px;display:inline-block"></span>` : ''}
         ${allTags.map(t => {
           const n = counts.filter(m=>(m.tags||[]).includes(t)).length;
-          return `<button class="chip ${mTagFilter===t?'on':''}" onclick="mTagFilter=mTagFilter===${jsArg(t)}?'':${jsArg(t)};mFavOnly=false;renderMusicas()">${escHtml(t)} <span class="chip-count">${n}</span></button>`;
+          return `<button class="chip ${mTagFilter===t?'on':''}" onclick="mTagFilter=mTagFilter===${jsArg(t)}?'':${jsArg(t)};mFavOnly=false;renderMusicas(false)">${escHtml(t)} <span class="chip-count">${n}</span></button>`;
         }).join('')}
       `;
     }
 
     const songlistEl = document.querySelector('.songlist');
     if (songlistEl) {
-      songlistEl.innerHTML = `
-        <div class="songlist-head">
-          <div></div>
-          <div>Título · Artista</div>
-          <div>Estilos</div>
-          <div>Tom</div>
-          <div>BPM · Duração</div>
-          <div></div>
-        </div>
-        ${allMusicas.map(m => `
-          <div class="songrow" onclick="openEdit('${m.id}')">
-            <button class="song-fav ${m.favorito?'on':''}" onclick="event.stopPropagation();toggleFav('${m.id}',${!!m.favorito})">
-              ${m.favorito ? '★' : '☆'}
-            </button>
-            <div>
-              <div class="song-title">${escHtml(m.titulo)}</div>
-              <div class="song-artist">${escHtml(m.artista)}</div>
-            </div>
-            <div class="song-tags">
-              ${(m.tags||[]).map(t=>`<span class="song-tag">${escHtml(t)}</span>`).join('')}
-            </div>
-            <div class="song-tom">${escHtml(m.tom)}</div>
-            <div class="song-meta">
-              ${m.bpm ? `<span class="bpm">${m.bpm} bpm</span>` : ''}
-              ${m.duracao_min ? `<span class="dur">${m.duracao_min}min</span>` : ''}
-            </div>
-            <div class="song-action">
-              <button class="song-play" onclick="event.stopPropagation();openApresentacao('${m.id}')">▶</button>
-            </div>
-          </div>
-        `).join('')}
-        ${allMusicas.length===0 ? `
-          <div class="empty">
-            <h3>${(mFilter||mFavOnly||mTagFilter) ? 'Nenhuma música encontrada' : 'Biblioteca vazia'}</h3>
-            <p>${(mFilter||mFavOnly||mTagFilter) ? 'Tente outros termos ou limpe os filtros.' : 'Adicione cifras via link ou comece do zero.'}</p>
-            ${!(mFilter||mFavOnly||mTagFilter) ? `<button class="btn btn-primary" onclick="openImport()">✦ Importar via link</button>` : ''}
-          </div>
-        ` : ''}
-      `;
+      songlistEl.innerHTML = _renderSonglistInner(allMusicas);
     }
     atualizarAvisoDuplicadas(counts);
     return;
@@ -658,69 +734,81 @@ async function renderMusicas() {
           <span class="search-ico">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           </span>
-          <input placeholder="Buscar por título, artista ou tom…" value="${mFilter}" oninput="onSearchInput(this.value)" id="search-input"/>
+          <input placeholder="Buscar por título, artista ou tom…" value="${escAttr(mFilter)}" oninput="onSearchInput(this.value)" id="search-input"/>
         </div>
-        <select onchange="mTomFilter=this.value;renderMusicas()" style="width: 130px; flex: 0 0 auto; margin: 0; height: 44px; padding: 0 32px 0 12px; border-radius: 10px;">
+        <select id="filter-tom" onchange="mTomFilter=this.value;renderMusicas(false)" style="width: 124px; flex: 0 0 auto; margin: 0; height: 44px; padding: 0 28px 0 12px; border-radius: 10px;">
           <option value="">Tom: Todos</option>
-          ${['C', 'C#', 'Db', 'D', 'D#', 'Eb', 'E', 'F', 'F#', 'Gb', 'G', 'G#', 'Ab', 'A', 'A#', 'Bb', 'B', 
+          ${['C', 'C#', 'Db', 'D', 'D#', 'Eb', 'E', 'F', 'F#', 'Gb', 'G', 'G#', 'Ab', 'A', 'A#', 'Bb', 'B',
              'Cm', 'C#m', 'Dm', 'D#m', 'Ebm', 'Em', 'Fm', 'F#m', 'Gm', 'G#m', 'Am', 'A#m', 'Bbm', 'Bm']
              .map(t => `<option value="${t}" ${mTomFilter===t?'selected':''}>${t}</option>`).join('')}
+        </select>
+        <select id="filter-sort" onchange="setMusicasSort(this.value)" style="width: 144px; flex: 0 0 auto; margin: 0; height: 44px; padding: 0 28px 0 12px; border-radius: 10px;" title="Ordenar músicas">
+          <option value="titulo" ${mSort==='titulo'?'selected':''}>Ordem: Título</option>
+          <option value="artista" ${mSort==='artista'?'selected':''}>Ordem: Artista</option>
+          <option value="tom" ${mSort==='tom'?'selected':''}>Ordem: Tom</option>
+          <option value="recentes" ${mSort==='recentes'?'selected':''}>Ordem: Recentes</option>
         </select>
       </div>
 
       <div id="dup-aviso"></div>
 
       <div class="chiprow">
-        <button class="chip ${noFilter?'on':''}" onclick="mFavOnly=false;mTagFilter='';renderMusicas()">Todas <span class="chip-count">${counts.length}</span></button>
-        <button class="chip ${mFavOnly?'on':''}" onclick="mFavOnly=!mFavOnly;mTagFilter='';renderMusicas()">★ Favoritas <span class="chip-count">${favCount}</span></button>
+        <button class="chip ${noFilter?'on':''}" onclick="mFavOnly=false;mTagFilter='';renderMusicas(false)">Todas <span class="chip-count">${counts.length}</span></button>
+        <button class="chip ${mFavOnly?'on':''}" onclick="mFavOnly=!mFavOnly;mTagFilter='';renderMusicas(false)">★ Favoritas <span class="chip-count">${favCount}</span></button>
         ${allTags.length ? `<span style="width:1px;height:16px;background:var(--line);margin:0 4px;display:inline-block"></span>` : ''}
         ${allTags.map(t => {
           const n = counts.filter(m=>(m.tags||[]).includes(t)).length;
-          return `<button class="chip ${mTagFilter===t?'on':''}" onclick="mTagFilter=mTagFilter===${jsArg(t)}?'':${jsArg(t)};mFavOnly=false;renderMusicas()">${escHtml(t)} <span class="chip-count">${n}</span></button>`;
+          return `<button class="chip ${mTagFilter===t?'on':''}" onclick="mTagFilter=mTagFilter===${jsArg(t)}?'':${jsArg(t)};mFavOnly=false;renderMusicas(false)">${escHtml(t)} <span class="chip-count">${n}</span></button>`;
         }).join('')}
       </div>
 
       <div class="songlist">
-        <div class="songlist-head">
-          <div></div>
-          <div>Título · Artista</div>
-          <div>Estilos</div>
-          <div>Tom</div>
-          <div>BPM · Duração</div>
-          <div></div>
-        </div>
-        ${allMusicas.map(m => `
-          <div class="songrow" onclick="openEdit('${m.id}')">
-            <button class="song-fav ${m.favorito?'on':''}" onclick="event.stopPropagation();toggleFav('${m.id}',${!!m.favorito})">
-              ${m.favorito ? '★' : '☆'}
-            </button>
-            <div>
-              <div class="song-title">${escHtml(m.titulo)}</div>
-              <div class="song-artist">${escHtml(m.artista)}</div>
-            </div>
-            <div class="song-tags">
-              ${(m.tags||[]).map(t=>`<span class="song-tag">${escHtml(t)}</span>`).join('')}
-            </div>
-            <div class="song-tom">${escHtml(m.tom)}</div>
-            <div class="song-meta">
-              ${m.bpm ? `<span class="bpm">${m.bpm} bpm</span>` : ''}
-              ${m.duracao_min ? `<span class="dur">${m.duracao_min}min</span>` : ''}
-            </div>
-            <div class="song-action">
-              <button class="song-play" onclick="event.stopPropagation();openApresentacao('${m.id}')">▶</button>
-            </div>
-          </div>
-        `).join('')}
-        ${allMusicas.length===0 ? `
-          <div class="empty">
-            <h3>${(mFilter||mFavOnly||mTagFilter) ? 'Nenhuma música encontrada' : 'Biblioteca vazia'}</h3>
-            <p>${(mFilter||mFavOnly||mTagFilter) ? 'Tente outros termos ou limpe os filtros.' : 'Adicione cifras via link ou comece do zero.'}</p>
-            ${!(mFilter||mFavOnly||mTagFilter) ? `<button class="btn btn-primary" onclick="openImport()">✦ Importar via link</button>` : ''}
-          </div>
-        ` : ''}
+        ${_renderSonglistInner(allMusicas)}
       </div>
     </div>`;
   atualizarAvisoDuplicadas(counts);
+}
+
+function _renderSonglistInner(lista) {
+  const temFiltro = mFilter || mFavOnly || mTagFilter || mTomFilter;
+  return `
+    <div class="songlist-head">
+      <div></div>
+      <div>Título · Artista</div>
+      <div>Estilos</div>
+      <div>Tom</div>
+      <div>BPM · Duração</div>
+      <div></div>
+    </div>
+    ${lista.map(m => `
+      <div class="songrow" onclick="openEdit('${m.id}')">
+        <button class="song-fav ${m.favorito?'on':''}" onclick="event.stopPropagation();toggleFav('${m.id}',${!!m.favorito})">
+          ${m.favorito ? '★' : '☆'}
+        </button>
+        <div>
+          <div class="song-title">${escHtml(m.titulo)}</div>
+          <div class="song-artist">${escHtml(m.artista)}</div>
+        </div>
+        <div class="song-tags">
+          ${(m.tags||[]).map(t=>`<span class="song-tag">${escHtml(t)}</span>`).join('')}
+        </div>
+        <div class="song-tom">${escHtml(m.tom)}</div>
+        <div class="song-meta">
+          ${m.bpm ? `<span class="bpm">${m.bpm} bpm</span>` : ''}
+          ${m.duracao_min ? `<span class="dur">${m.duracao_min}min</span>` : ''}
+        </div>
+        <div class="song-action">
+          <button class="song-play" onclick="event.stopPropagation();openApresentacao('${m.id}')">▶</button>
+        </div>
+      </div>
+    `).join('')}
+    ${lista.length===0 ? `
+      <div class="empty">
+        <h3>${temFiltro ? 'Nenhuma música encontrada' : 'Biblioteca vazia'}</h3>
+        <p>${temFiltro ? 'Tente outros termos ou limpe os filtros.' : 'Adicione cifras via link ou comece do zero.'}</p>
+        ${!temFiltro ? `<button class="btn btn-primary" onclick="openImport()">✦ Importar via link</button>` : ''}
+      </div>
+    ` : ''}`;
 }
 
 // ── Duplicadas ─────────────────────────────────────────────────────────
@@ -915,7 +1003,7 @@ async function doImportLote() {
   progress.innerHTML = urls.map((url, i) => `
     <div style="display:flex;align-items:center;gap:8px;padding:7px 4px;border-bottom:1px solid var(--line);font-size:13px;">
       <span id="lote-icon-${i}" style="width:18px;text-align:center;flex-shrink:0;">⏳</span>
-      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-dim)" title="${url}">${url}</span>
+      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-dim)" title="${escAttr(url)}">${escHtml(url)}</span>
       <span id="lote-status-${i}" style="color:var(--text-dim);white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;" title="">Aguardando...</span>
     </div>
   `).join('');
@@ -1077,59 +1165,6 @@ function trocarTituloArtista() {
   renderEditModal();
 }
 
-function separarVezes(nome) {
-  const m = (nome || '').match(/^(.*?)\s+[x×](\d+)$/i);
-  return m ? { nome: m[1], vezes: Number(m[2]) || 1 } : { nome: nome || '', vezes: 1 };
-}
-
-function juntarVezes(nome, vezes) {
-  return vezes > 1 ? `${nome} x${vezes}` : nome;
-}
-
-function gerarGradeDaCifra(cifra) {
-  const secoes = [];
-  let atual = null;
-  for (const l of parseCifra(cifraParaTexto(cifra))) {
-    if (l.secao || !atual) {
-      atual = { nome: l.secao || 'Intro', acordes: [] };
-      secoes.push(atual);
-    }
-    for (const tk of (l.acordes || '').split(/\s+/)) {
-      const rep = tk.match(REPETE_RE);
-      if (rep) atual.acordes.push(`x${rep[1] || rep[2]}`);
-      else if (tk === '%') atual.acordes.push(tk);
-      else if (CHORD_TOKEN_RE.test(tk) && atual.acordes[atual.acordes.length - 1] !== tk) atual.acordes.push(tk);
-    }
-  }
-  const tabela = [], vistos = new Set(), contagem = {};
-  let ultima = null;
-  for (const s of secoes) {
-    if (!s.acordes.length) continue;
-    const grid = [];
-    for (let i = 0; i < s.acordes.length; i += 4) {
-      const row = s.acordes.slice(i, i + 4);
-      while (row.length < 4) row.push('%');
-      grid.push(row);
-    }
-    const { nome, vezes } = separarVezes(s.nome);
-    const chave = nome + JSON.stringify(grid);
-    // Seção igual logo em seguida vira repetição; igual mais adiante não precisa aparecer de novo
-    if (ultima && ultima.chave === chave) {
-      ultima.vezes += vezes;
-      ultima.item.nome_secao = juntarVezes(ultima.rotulo, ultima.vezes);
-      continue;
-    }
-    if (vistos.has(chave)) continue;
-    vistos.add(chave);
-    contagem[nome] = (contagem[nome] || 0) + 1;
-    const rotulo = contagem[nome] > 1 ? `${nome} ${contagem[nome]}` : nome;
-    const item = { nome_secao: juntarVezes(rotulo, vezes), grid };
-    tabela.push(item);
-    ultima = { chave, vezes, rotulo, item };
-  }
-  return tabela;
-}
-
 // ── Adicionar manual ───────────────────────────────────────────────────
 function openAddManual() {
   modal(`
@@ -1181,22 +1216,6 @@ async function openEdit(id, tab='info') {
   editM = m;
   _editDirty = false;
   renderEditModal();
-}
-
-function cifraParaTexto(cifra) {
-  return (cifra||[]).map((l, i) => {
-    let s = '';
-    if(l.secao)   s += `${i ? '\n' : ''}[${l.secao}]\n`;
-    if(l.acordes) s += l.acordes + '\n';
-    if(l.letra)   s += l.letra   + '\n';
-    return s;
-  }).join('');
-}
-
-function tabelaParaTexto(tabela) {
-  return (tabela||[]).map(s =>
-    `## ${s.nome_secao}\n` + (s.grid||[]).map(r=>r.join(' | ')).join('\n')
-  ).join('\n\n');
 }
 
 function renderEditModal() {
@@ -1352,6 +1371,10 @@ function renderEditModal() {
   `, 'modal-lg modal-editor');
 
   document.querySelector('#modal-root .modal').addEventListener('input', () => { _editDirty = true; });
+  document.getElementById('cifra-preview')?.addEventListener('click', e => {
+    const ch = e.target.closest?.('.ap-ch');
+    if (ch && typeof abrirDiagramaCavaco === 'function') abrirDiagramaCavaco(ch.textContent.trim());
+  });
   ligarGradeVisual();
   _modalGuard = () => {
     if (!_editDirty) return true;
@@ -1742,134 +1765,20 @@ async function doSave() {
   }
 }
 
-function transporLinhaAlinhada(linha, st) {
-  if (!st || !linha) return linha;
-  let out = '', excesso = 0;
-  for (const parte of linha.match(/\s+|\S+/g) || []) {
-    if (/^\s/.test(parte)) {
-      const n = Math.max(1, parte.length - excesso);
-      excesso -= parte.length - n;
-      out += ' '.repeat(n);
-    } else {
-      const novo = CHORD_TOKEN_RE.test(parte) ? jsTranspoeAcorde(parte, st) : parte;
-      excesso += novo.length - parte.length;
-      out += novo;
-    }
-  }
-  return out;
-}
-
 function doTransp(st, reset=false) {
   collectEdits();
   if (reset) st = -semitonesDiff(editM.tom_original, editM.tom);
   if (!st) return;
-  editM.cifra_tradicional = (editM.cifra_tradicional||[]).map(l => ({...l, acordes: transporLinhaAlinhada(l.acordes||'', st)}));
+  const novoTom = reset ? editM.tom_original : jsTomAposSt(editM.tom, st);
+  const bemol = jsUsarBemol(novoTom);
+  editM.cifra_tradicional = (editM.cifra_tradicional||[]).map(l => ({...l, acordes: transporLinhaAlinhada(l.acordes||'', st, bemol)}));
   editM.tabela = (editM.tabela||[]).map(s => ({
-    ...s, grid: (s.grid||[]).map(row => row.map(c => c === '%' ? c : jsTranspoeAcorde(c, st)))
+    ...s, grid: (s.grid||[]).map(row => row.map(c => (c === '%' || !CHORD_TOKEN_RE.test(c)) ? c : jsTranspoeAcorde(c, st, bemol)))
   }));
-  editM.tom = jsTranspoeAcorde(editM.tom, st);
+  editM.tom = novoTom;
   _editDirty = true;
   renderEditModal();
   toast(`Tom: ${editM.tom} — clique em Salvar para gravar`);
-}
-
-function semitonesDiff(orig, atual) {
-  const NOTAS=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-  const ENH={'Db':'C#','Eb':'D#','Fb':'E','Gb':'F#','Ab':'G#','Bb':'A#','Cb':'B'};
-  const norm = n => ENH[n]||n;
-  const get  = t => { const m=(t||'').match(/^([A-G][b#]?)/); return m ? NOTAS.indexOf(norm(m[1])) : -1; };
-  const o=get(orig), a=get(atual);
-  if(o<0||a<0) return 0;
-  let d=a-o; if(d>6)d-=12; if(d<-6)d+=12;
-  return d;
-}
-
-function parseCifra(text) {
-  const res = [];
-  let secaoAtual = '', pendente = null;
-  const push = (acordes, letra) => {
-    res.push({secao: secaoAtual, acordes, letra});
-    secaoAtual = '';
-  };
-  for(const line of text.split('\n')) {
-    const t = line.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+$/, '');
-    if(!t.trim()) continue;
-    const sm = t.trim().match(/^\[(.+)\]$/);
-    if(sm) {
-      if(pendente !== null) { push(pendente, ''); pendente = null; }
-      secaoAtual = sm[1].trim();
-      continue;
-    }
-    if(isChordLine(t)) {
-      if(pendente !== null) push(pendente, '');
-      pendente = t;
-    } else if(pendente !== null) {
-      push(pendente, t);
-      pendente = null;
-    } else {
-      push('', t);
-    }
-  }
-  if(pendente !== null) push(pendente, '');
-  return res;
-}
-
-// ── Renderização da cifra (palco + prévia do editor) ───────────────────
-function spanAcorde(tk) {
-  return CHORD_TOKEN_RE.test(tk)
-    ? `<span class="ap-ch" data-original="${escAttr(tk)}">${escHtml(tk)}</span>`
-    : escHtml(tk);
-}
-
-function spansAcordes(linha) {
-  return (linha.match(/\s+|\S+/g) || []).map(p => /^\s/.test(p) ? p : spanAcorde(p)).join('');
-}
-
-function renderParCifra(acordes, letra) {
-  const pos = [...acordes.matchAll(/\S+/g)].map(m => ({ col: m.index, tk: m[0] }));
-  const seg = (tk, txt) =>
-    `<span class="ap-seg"><span class="ap-seg-ch">${tk ? spanAcorde(tk) : ''}</span><span class="ap-seg-ly">${escHtml(txt)}</span></span>`;
-  let html = pos[0].col > 0 && letra.slice(0, pos[0].col) ? seg('', letra.slice(0, pos[0].col)) : '';
-  pos.forEach((p, i) => {
-    html += seg(p.tk, letra.slice(p.col, i + 1 < pos.length ? pos[i + 1].col : undefined));
-  });
-  return `<div class="ap-par">${html}</div>`;
-}
-
-function renderCifraHtml(cifra) {
-  let secaoAtual = '';
-  return (cifra||[]).map(l => {
-    let h = '';
-    if (l.secao && l.secao !== secaoAtual) {
-      secaoAtual = l.secao;
-      h += `<div class="ap-secao-l">${escHtml(l.secao)}</div>`;
-    }
-    if (l.acordes && !l.acordes.trim()) l = {...l, acordes: ''};
-    if (l.acordes && l.letra) h += renderParCifra(l.acordes, l.letra);
-    else if (l.acordes)       h += `<div class="ap-acorde-l">${spansAcordes(l.acordes)}</div>`;
-    else if (l.letra)         h += `<div class="ap-letra-l">${escHtml(l.letra)}</div>`;
-    return h;
-  }).join('');
-}
-
-function parseTabela(text) {
-  const lines = text.split('\n');
-  const secoes = [];
-  let cur = null;
-  for(const line of lines) {
-    const t = line.trim();
-    if(!t) continue;
-    if(t.startsWith('##')) {
-      if(cur) secoes.push(cur);
-      cur = {nome_secao: t.replace(/^##\s*/,''), grid: []};
-    } else {
-      if(!cur) cur = {nome_secao: 'Principal', grid: []};
-      const cells = t.split('|').map(c=>c.trim()).filter(Boolean);
-      if(cells.length) cur.grid.push(cells);
-    }
-  }
-  if(cur) secoes.push(cur);
-  return secoes;
 }
 
 async function delMusica(id, titulo, fromModal=false) {
@@ -2104,88 +2013,115 @@ async function doImportBackup(input) {
   finally { unload(); }
 }
 
-// ── Transposição de Chords no Palco (JS Frontend) ────────────────────────
-const JS_NOTAS = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-const JS_ENHAR = {'Db':'C#','Eb':'D#','Fb':'E','Gb':'F#','Ab':'G#','Bb':'A#','Cb':'B'};
-
-function jsNormaliza(n) {
-  if (!n) return '';
-  const clean = String(n).replace('♭', 'b').replace('♯', '#');
-  return JS_ENHAR[clean] || clean;
-}
-
-function jsTranspoeAcorde(acorde, st) {
-  if (st === 0) return acorde;
-  return acorde.split('/').map(part => {
-    const m = part.match(/^([A-G][b#]?)(.*)$/);
-    if (!m) return part;
-    let raiz = m[1];
-    const suf = m[2];
-    raiz = jsNormaliza(raiz);
-    const idx = JS_NOTAS.indexOf(raiz);
-    if (idx === -1) return part;
-    let newIdx = (idx + st) % 12;
-    if (newIdx < 0) newIdx += 12;
-    return JS_NOTAS[newIdx] + suf;
-  }).join('/');
-}
-
-function jsTranspoeLinha(linha, st) {
-  if (st === 0) return linha;
-  const chordRegex = /\b([A-G][b#]?(?:m|maj|min|dim|aug|sus|add|M|7M|\+)?[0-9]?(?:\/[A-G][b#]?(?:m|maj|min|dim|aug|sus|add|M|7M|\+)?[0-9]?)?)(?![A-Za-z0-9#])/g;
-  return linha.replace(chordRegex, (match) => {
-    return jsTranspoeAcorde(match, st);
-  });
-}
-
+// ── Transposição no Palco (com bemóis, sessão e salvar tom) ────────────
 let _apTransposeDiff = 0;
+let _apTranspSessao  = {};
+let _apMusicaAtual   = null;
+let _apCacheMusicas  = {};
+
+function aplicarTransposicaoNoPalco(diff, avisar = false) {
+  _apTransposeDiff = diff;
+  if (_apMusicaId) {
+    if (diff === 0) delete _apTranspSessao[_apMusicaId];
+    else _apTranspSessao[_apMusicaId] = diff;
+  }
+
+  const tomBadge = document.getElementById('ap-tom-stage');
+  let novoTom = '';
+  if (tomBadge) {
+    const origTom = tomBadge.dataset.original || '';
+    novoTom = diff === 0 ? origTom : jsTomAposSt(origTom, diff);
+    tomBadge.textContent = novoTom;
+  }
+  const bemol = jsUsarBemol(novoTom);
+
+  document.querySelectorAll('#ap-root .ap-ch').forEach(el => {
+    el.textContent = diff === 0 ? el.dataset.original : jsTranspoeAcorde(el.dataset.original, diff, bemol);
+  });
+
+  document.querySelectorAll('#ap-root .ap-grid-cell').forEach(el => {
+    const orig = el.dataset.original;
+    if (!orig) return;
+    if (diff === 0 || orig === '%' || !CHORD_TOKEN_RE.test(orig)) el.textContent = orig;
+    else el.textContent = jsTranspoeAcorde(orig, diff, bemol);
+  });
+
+  const saveBtn = document.getElementById('ap-save-transp');
+  if (saveBtn) saveBtn.style.display = diff !== 0 ? 'inline-flex' : 'none';
+
+  if (avisar) {
+    toast(diff === 0 ? `Tom original (${novoTom})` : `Tom: ${novoTom} (${diff > 0 ? '+' : ''}${diff} st)`);
+  }
+}
 
 function transposeStage(st) {
-  _apTransposeDiff += st;
-  
-  // Atualiza badge do tom
-  const tomBadge = document.getElementById('ap-tom-stage');
-  if (tomBadge) {
-    const origTom = tomBadge.dataset.original;
-    tomBadge.textContent = jsTranspoeAcorde(origTom, _apTransposeDiff);
-  }
-  
-  // Atualiza todos os acordes da cifra
-  document.querySelectorAll('#ap-root .ap-ch').forEach(el => {
-    el.textContent = jsTranspoeAcorde(el.dataset.original, _apTransposeDiff);
-  });
-
-  // Atualiza todas as células da grade de acordes
-  document.querySelectorAll('.ap-grid-cell').forEach(el => {
-    const origChord = el.dataset.original;
-    if (origChord) {
-      el.textContent = jsTranspoeLinha(origChord, _apTransposeDiff);
-    }
-  });
-  
-  toast(`Tom transposto: ${_apTransposeDiff > 0 ? '+' : ''}${_apTransposeDiff} semitons`);
+  aplicarTransposicaoNoPalco(_apTransposeDiff + st, true);
 }
 
-// ── Modo Apresentação ──────────────────────────────────────────────────
-async function openApresentacao(id) {
-  const m = await api.get(`/api/musicas/${id}`);
-  const cifra = m.cifra_tradicional || [];
+async function salvarTransposicaoPalco() {
+  if (!_apMusicaAtual || !_apTransposeDiff) return;
+  const diff = _apTransposeDiff;
+  const origTom = _apMusicaAtual.tom || 'C';
+  const novoTom = jsTomAposSt(origTom, diff);
+  const bemol = jsUsarBemol(novoTom);
+  const novaCifra = (_apMusicaAtual.cifra_tradicional || []).map(l => ({
+    ...l, acordes: transporLinhaAlinhada(l.acordes || '', diff, bemol)
+  }));
+  const novaTabela = (_apMusicaAtual.tabela || []).map(s => ({
+    ...s,
+    grid: (s.grid || []).map(row => row.map(c => (c === '%' || !CHORD_TOKEN_RE.test(c)) ? c : jsTranspoeAcorde(c, diff, bemol)))
+  }));
+  try {
+    const r = await api.put(`/api/musicas/${_apMusicaAtual.id}`, {
+      tom: novoTom, cifra_tradicional: novaCifra, tabela: novaTabela
+    });
+    if (r.erro) throw new Error(r.erro);
+    _apMusicaAtual = { ..._apMusicaAtual, tom: novoTom, cifra_tradicional: novaCifra, tabela: novaTabela };
+    _apCacheMusicas[_apMusicaAtual.id] = _apMusicaAtual;
+    if (_apRepList[_apRepIdx]?.id === _apMusicaAtual.id) _apRepList[_apRepIdx].tom = novoTom;
+    delete _apTranspSessao[_apMusicaAtual.id];
+    _apTransposeDiff = 0;
+    _preencherConteudoPalco(_apMusicaAtual);
+    _atualizarRepNav();
+    toast(r.offline ? `💾 Tom ${novoTom} salvo localmente` : `✅ Tom salvo em ${novoTom}!`);
+  } catch (e) {
+    toast('❌ ' + e.message, 'err');
+  }
+}
 
-  const bpm = m.bpm || 80;
-  const pref = apPrefs()[id] || {};
-  const scrollSpeed = pref.speed || Math.max(0.3, Math.min(3, bpm / 80));
-  _apMusicaId = id;
-  _apScrollSpeed = scrollSpeed;
-  _apZoom = pref.zoom || parseFloat(localStorage.getItem('apZoom')) || 1.0;
+function _normalizarMusicaPalco(raw) {
+  if (!raw) return null;
+  const m = normalizarMusicaLocal(raw);
+  const cifra = Array.isArray(m.cifra_tradicional)
+    ? m.cifra_tradicional
+    : (() => { try { return JSON.parse(m.cifra_json || '[]'); } catch { return []; } })();
+  const tabela = Array.isArray(m.tabela)
+    ? m.tabela
+    : (() => { try { return JSON.parse(m.tabela_json || '[]'); } catch { return []; } })();
+  return { ...m, cifra_tradicional: cifra, tabela };
+}
 
-  const html = renderCifraHtml(parseCifra(cifraParaTexto(cifra)));
+function _resolverMusicaPalcoSync(id) {
+  if (_apCacheMusicas[id]) return _apCacheMusicas[id];
+  if (Array.isArray(_musicasMem)) {
+    const found = _musicasMem.find(x => x.id === id);
+    if (found && (found.cifra_tradicional !== undefined || found.cifra_json !== undefined)) {
+      const norm = _normalizarMusicaPalco(found);
+      _apCacheMusicas[id] = norm;
+      return norm;
+    }
+  }
+  return null;
+}
 
-  const gridSections = m.tabela || [];
-  const gridHtml = gridSections.length ? gridSections.map(s => {
+function _renderGridPalcoHtml(tabela) {
+  const gridSections = tabela || [];
+  return gridSections.length ? gridSections.map(s => {
     const secaoNome = s.nome_secao || '';
     const rowsHtml = (s.grid || []).map(row => {
       const cellsHtml = row.map(cell => {
-        return `<div class="ap-grid-cell" data-original="${escAttr(cell)}">${escHtml(cell)}</div>`;
+        const ehAcorde = cell && cell !== '%' && CHORD_TOKEN_RE.test(cell);
+        return `<div class="ap-grid-cell ${ehAcorde ? 'ap-ch-click' : ''}" data-original="${escAttr(cell)}">${escHtml(cell)}</div>`;
       }).join('');
       return `<div class="ap-grid-row">${cellsHtml}</div>`;
     }).join('');
@@ -2193,11 +2129,114 @@ async function openApresentacao(id) {
       <div class="ap-grid-secao">
         <div class="ap-secao-l">${escHtml(secaoNome)}</div>
         <div class="ap-grid-container">${rowsHtml}</div>
-      </div>
-    `;
+      </div>`;
   }).join('') : '<div style="color:var(--text-faint);padding:60px;text-align:center;font-family:var(--font-m)">Nenhuma grade de acordes cadastrada</div>';
+}
 
+function _preencherConteudoPalco(m) {
+  const id = m.id;
+  const cifra = m.cifra_tradicional || [];
+  const bpm = m.bpm || 80;
+  const pref = apPrefs()[id] || {};
+  const scrollSpeed = pref.speed || Math.max(0.3, Math.min(3, bpm / 80));
+
+  _apMusicaId = id;
+  _apMusicaAtual = m;
+  _apScrollSpeed = scrollSpeed;
+  _apZoom = pref.zoom || parseFloat(localStorage.getItem('apZoom')) || 1.0;
   _apBpm = bpm;
+
+  // Para o auto-scroll ao trocar de música
+  if (_apScrollActive) toggleAutoScroll();
+
+  const root = document.getElementById('ap-root');
+  if (root) root.style.setProperty('--ap-zoom', _apZoom);
+
+  const titleEl = document.getElementById('ap-title');
+  if (titleEl) titleEl.textContent = m.titulo || '';
+  const artistEl = document.getElementById('ap-artist');
+  if (artistEl) artistEl.textContent = m.artista || '';
+  const zoomLbl = document.getElementById('ap-zoom-val');
+  if (zoomLbl) zoomLbl.textContent = `${Math.round(_apZoom * 100)}%`;
+
+  const tomBadge = document.getElementById('ap-tom-stage');
+  if (tomBadge) {
+    tomBadge.dataset.original = m.tom || 'C';
+    tomBadge.textContent = m.tom || 'C';
+  }
+
+  const speedEl = document.getElementById('ap-speed');
+  if (speedEl) speedEl.value = scrollSpeed.toFixed(1);
+  const speedValEl = document.getElementById('ap-speed-val');
+  if (speedValEl) speedValEl.textContent = `${scrollSpeed.toFixed(1)}×`;
+
+  const metroInfo = document.getElementById('ap-metro-info');
+  if (metroInfo) metroInfo.textContent = bpm;
+
+  const notasEl = document.getElementById('ap-notas');
+  const notasTxt = (m.notas || '').trim();
+  if (notasEl) {
+    if (notasTxt) {
+      notasEl.style.display = 'flex';
+      notasEl.innerHTML = `<span class="ap-notas-ico">📝</span><div class="ap-notas-txt">${escHtml(notasTxt)}</div>`;
+    } else {
+      notasEl.style.display = 'none';
+      notasEl.innerHTML = '';
+    }
+  }
+
+  const html = renderCifraHtml(parseCifra(cifraParaTexto(cifra)));
+  const viewCifra = document.getElementById('ap-view-cifra');
+  if (viewCifra) {
+    viewCifra.innerHTML = html || '<div style="color:var(--text-faint);padding:60px;text-align:center;font-family:var(--font-m)">Nenhuma cifra cadastrada</div>';
+  }
+  const viewGrid = document.getElementById('ap-view-grid');
+  if (viewGrid) viewGrid.innerHTML = _renderGridPalcoHtml(m.tabela);
+
+  const body = document.getElementById('ap-body');
+  if (body) body.scrollTop = 0;
+
+  // Restaura transposição feita nessa música na sessão atual (se houver)
+  aplicarTransposicaoNoPalco(_apTranspSessao[id] || 0, false);
+}
+
+function toggleTemaSolPalco() {
+  const atual = localStorage.getItem('sm-bg') || 'midnight';
+  let proximo;
+  if (atual === 'sunlight') {
+    proximo = localStorage.getItem('sm-bg-dark') || 'midnight';
+  } else {
+    localStorage.setItem('sm-bg-dark', atual);
+    proximo = 'sunlight';
+  }
+  saveAppearanceKey('sm-bg', proximo);
+  const btn = document.getElementById('ap-sun-btn');
+  if (btn) {
+    btn.classList.toggle('on', proximo === 'sunlight');
+    btn.textContent = proximo === 'sunlight' ? '🌙' : '☀️';
+  }
+  toast(proximo === 'sunlight' ? '☀️ Tema claro (Palco ao Sol)' : '🌙 Tema escuro');
+}
+
+// ── Modo Apresentação ──────────────────────────────────────────────────
+async function openApresentacao(id, { reusarOverlay = false } = {}) {
+  let m = _resolverMusicaPalcoSync(id);
+  if (!m) {
+    m = _normalizarMusicaPalco(await api.get(`/api/musicas/${id}`));
+    if (m) _apCacheMusicas[id] = m;
+  }
+  if (!m) return;
+
+  // Reutilizar o overlay já montado preserva #ap-pedal-sink focado no iOS Safari e evita piscar a tela!
+  if (reusarOverlay && document.getElementById('ap-root')) {
+    _preencherConteudoPalco(m);
+    _atualizarRepNav();
+    return;
+  }
+
+  if (document.getElementById('ap-root')) closeApresentacao(false);
+
+  const isSun = (localStorage.getItem('sm-bg') || 'midnight') === 'sunlight';
 
   document.body.insertAdjacentHTML('beforeend', `
     <div class="ap-overlay" id="ap-root" style="--ap-zoom: ${_apZoom};">
@@ -2207,60 +2246,79 @@ async function openApresentacao(id) {
       <div class="ap-bar">
         <button class="ap-back" onclick="closeApresentacao()">✕</button>
         <div class="ap-titles">
-          <div class="ap-title">${escHtml(m.titulo)}</div>
-          <div class="ap-artist">${escHtml(m.artista)}</div>
+          <div class="ap-title" id="ap-title"></div>
+          <div class="ap-artist" id="ap-artist"></div>
         </div>
         <div class="ap-zoom-container" style="display:flex;align-items:center;gap:4px;margin-right:8px;">
           <button class="ap-btn" onclick="changeApZoom(-0.1)" title="Diminuir fonte ([)" style="width:28px;height:28px;font-size:11px;padding:0;">A-</button>
-          <span id="ap-zoom-val" style="font-size:11px;color:var(--text-dim);min-width:32px;text-align:center;font-family:var(--font-m);">${Math.round(_apZoom*100)}%</span>
+          <span id="ap-zoom-val" style="font-size:11px;color:var(--text-dim);min-width:32px;text-align:center;font-family:var(--font-m);">100%</span>
           <button class="ap-btn" onclick="changeApZoom(0.1)" title="Aumentar fonte (])" style="width:28px;height:28px;font-size:11px;padding:0;">A+</button>
         </div>
         <div class="ap-transpose-container" style="display:flex;align-items:center;gap:6px;margin-right:12px;">
           <button class="ap-btn" onclick="transposeStage(-1)" title="Transpor -1 semitom" style="width:32px;height:32px;font-size:12px;padding:0;">♭</button>
-          <div class="ap-tom-large" id="ap-tom-stage" data-original="${escAttr(m.tom)}">${escHtml(m.tom)}</div>
+          <div class="ap-tom-large" id="ap-tom-stage" data-original=""></div>
           <button class="ap-btn" onclick="transposeStage(1)" title="Transpor +1 semitom" style="width:32px;height:32px;font-size:12px;padding:0;">♯</button>
+          <button class="ap-btn ap-save-transp" id="ap-save-transp" onclick="salvarTransposicaoPalco()" title="Salvar este tom na biblioteca" style="display:none;width:auto;padding:0 8px;height:30px;font-size:11px;">💾</button>
         </div>
         <div class="ap-controls">
           <div class="ap-speed">
             <span>vel.</span>
-            <input type="range" min="0.3" max="3.5" step="0.1" value="${scrollSpeed.toFixed(1)}" id="ap-speed" oninput="setScrollSpeed(this.value)">
-            <span id="ap-speed-val">${scrollSpeed.toFixed(1)}×</span>
+            <input type="range" min="0.3" max="3.5" step="0.1" value="1.0" id="ap-speed" oninput="setScrollSpeed(this.value)">
+            <span id="ap-speed-val">1.0×</span>
           </div>
-          <button class="ap-btn ${_apSoloAcordes ? 'on' : ''}" id="ap-view-mode-btn" onclick="toggleApViewMode()" title="Alternar Letra/Grade de Acordes">▤</button>
+          <button class="ap-btn ${isSun ? 'on' : ''}" id="ap-sun-btn" onclick="toggleTemaSolPalco()" title="Alternar tema claro (Palco ao Sol) / escuro">${isSun ? '🌙' : '☀️'}</button>
+          <button class="ap-btn ${_apSoloAcordes ? 'on' : ''}" id="ap-view-mode-btn" onclick="toggleApViewMode()" title="Alternar Letra/Grade de Acordes (G)">▤</button>
           <button class="ap-btn ${_apPedal ? 'on' : ''}" id="ap-pedal-btn" onclick="togglePedal()" title="Modo pedal: qualquer tecla do pedal avança ou volta (D)">🦶</button>
-          <button class="ap-btn" id="ap-metro-btn" onclick="toggleMetronomo()" title="Metrônomo">🥁</button>
+          <button class="ap-btn" id="ap-metro-btn" onclick="toggleMetronomo()" title="Metrônomo (M)">🥁</button>
           <button class="ap-btn" id="ap-scroll-btn" onclick="toggleAutoScroll()" title="Auto-scroll (espaço)">▶</button>
         </div>
       </div>
       <div class="ap-stage" id="ap-body">
-        <div class="ap-content" id="ap-view-cifra" style="${_apSoloAcordes ? 'display:none' : ''}">${html || '<div style="color:var(--text-faint);padding:60px;text-align:center;font-family:var(--font-m)">Nenhuma cifra cadastrada</div>'}</div>
-        <div class="ap-content" id="ap-view-grid" style="${_apSoloAcordes ? '' : 'display:none'}">${gridHtml}</div>
+        <div class="ap-notas" id="ap-notas" style="display:none"></div>
+        <div class="ap-content" id="ap-view-cifra" style="${_apSoloAcordes ? 'display:none' : ''}"></div>
+        <div class="ap-content" id="ap-view-grid" style="${_apSoloAcordes ? '' : 'display:none'}"></div>
         <div id="ap-proxima"></div>
       </div>
       <div class="metro" id="ap-metro" style="display:none">
-        <div class="metro-beats">
-          <div class="metro-dot first" id="mb-0"></div>
-          <div class="metro-dot" id="mb-1"></div>
-          <div class="metro-dot" id="mb-2"></div>
-          <div class="metro-dot" id="mb-3"></div>
+        <div class="metro-beats" id="ap-metro-beats"></div>
+        <div class="metro-bpm-ctrl">
+          <button class="metro-mini-btn" onclick="ajustarMetroBpm(-2)" title="Diminuir BPM">−</button>
+          <div>
+            <div class="metro-bpm" id="ap-metro-info">80</div>
+            <div class="metro-bpm-sub">bpm</div>
+          </div>
+          <button class="metro-mini-btn" onclick="ajustarMetroBpm(2)" title="Aumentar BPM">+</button>
         </div>
-        <div>
-          <div class="metro-bpm" id="ap-metro-info">${bpm}</div>
-          <div class="metro-bpm-sub">bpm</div>
+        <div class="metro-extra">
+          <button class="metro-mini-btn" id="ap-metro-comp" onclick="alternarCompassoMetro()" title="Mudar compasso (2/4, 3/4, 4/4)">${_apCompasso}/4</button>
+          <button class="metro-mini-btn" onclick="tapTempoMetro()" title="Marcar andamento no toque">Tap</button>
         </div>
         <button class="metro-toggle off" id="ap-metro-toggle" onclick="toggleMetronomo()">▶</button>
       </div>
     </div>`);
 
+  _preencherConteudoPalco(m);
+  _renderMetroDots();
+
   document.addEventListener('keydown', apKeyHandler);
   requestWakeLock();
   document.addEventListener('visibilitychange', handleVisibilityChange);
-  ligarSwipePalco(document.getElementById('ap-body'));
+  const bodyEl = document.getElementById('ap-body');
+  ligarSwipePalco(bodyEl);
+
+  // Toque/clique em qualquer acorde mostra o diagrama no cavaquinho (D-G-B-D)
+  bodyEl?.addEventListener('click', e => {
+    const ch = e.target.closest?.('.ap-ch, .ap-grid-cell.ap-ch-click');
+    if (ch && typeof abrirDiagramaCavaco === 'function') {
+      e.stopPropagation();
+      abrirDiagramaCavaco(ch.textContent.trim());
+    }
+  });
 
   const apRootEl = document.getElementById('ap-root');
   if (apRootEl) {
     const manterFoco = (e) => {
-      if (!e.target || (e.target.id !== 'ap-speed' && e.target.tagName !== 'SELECT' && e.target.tagName !== 'TEXTAREA')) {
+      if (!e.target || (e.target.id !== 'ap-speed' && e.target.tagName !== 'SELECT' && e.target.tagName !== 'TEXTAREA' && e.target.id !== 'admin-pw-input')) {
         garantirFocoPedal();
       }
     };
@@ -2271,7 +2329,7 @@ async function openApresentacao(id) {
   if (sinkEl) {
     sinkEl.addEventListener('input', () => { sinkEl.value = ''; });
     sinkEl.addEventListener('blur', () => {
-      if (document.getElementById('ap-root') && document.activeElement?.id !== 'ap-speed') {
+      if (document.getElementById('ap-root') && !document.getElementById('pw-modal-root') && document.activeElement?.id !== 'ap-speed') {
         setTimeout(garantirFocoPedal, 50);
       }
     });
@@ -2325,7 +2383,6 @@ async function requestWakeLock() {
   if (!('wakeLock' in navigator)) return;
   try {
     _apWakeLock = await navigator.wakeLock.request('screen');
-    console.log('Screen Wake Lock active');
   } catch (err) {
     console.warn(`Screen Wake Lock error: ${err.name}, ${err.message}`);
   }
@@ -2336,7 +2393,6 @@ async function releaseWakeLock() {
   try {
     await _apWakeLock.release();
     _apWakeLock = null;
-    console.log('Screen Wake Lock released');
   } catch (err) {
     console.error(err);
   }
@@ -2356,6 +2412,9 @@ let _apMetroActive    = false;
 let _apAudioCtx       = null;
 let _apBpm            = 80;
 let _apBeat           = 0;
+let _apNextNoteTime   = 0;
+let _apCompasso       = parseInt(localStorage.getItem('apCompasso')) || 2; // 2/4 padrão para samba/choro/forró
+let _apTapTimes       = [];
 let _apRepList        = [];
 let _apRepIdx         = -1;
 let _apSoloAcordes    = localStorage.getItem('apSoloAcordes') === 'true';
@@ -2367,9 +2426,7 @@ function changeApZoom(delta) {
   localStorage.setItem('apZoom', _apZoom.toString());
   salvarApPref('zoom', _apZoom);
   const root = document.getElementById('ap-root');
-  if (root) {
-    root.style.setProperty('--ap-zoom', _apZoom);
-  }
+  if (root) root.style.setProperty('--ap-zoom', _apZoom);
   const zoomLbl = document.getElementById('ap-zoom-val');
   if (zoomLbl) zoomLbl.textContent = `${Math.round(_apZoom * 100)}%`;
   toast(`Tamanho da fonte: ${Math.round(_apZoom * 100)}%`);
@@ -2382,15 +2439,9 @@ function toggleApViewMode() {
   const viewGrid = document.getElementById('ap-view-grid');
   const btn = document.getElementById('ap-view-mode-btn');
   if (viewCifra && viewGrid) {
-    if (_apSoloAcordes) {
-      viewCifra.style.display = 'none';
-      viewGrid.style.display = 'block';
-      if (btn) btn.classList.add('on');
-    } else {
-      viewCifra.style.display = 'block';
-      viewGrid.style.display = 'none';
-      if (btn) btn.classList.remove('on');
-    }
+    viewCifra.style.display = _apSoloAcordes ? 'none' : 'block';
+    viewGrid.style.display  = _apSoloAcordes ? 'block' : 'none';
+    if (btn) btn.classList.toggle('on', _apSoloAcordes);
   }
 }
 
@@ -2402,6 +2453,16 @@ async function openPalcoRep(id) {
   }
   _apRepList = rep.musicas;
   _apRepIdx  = 0;
+
+  // Pré-popula cache de músicas em memória para troca instantânea (síncrona no pedal do iPhone)
+  try {
+    const todas = await carregarMusicasMem(false);
+    for (const s of rep.musicas) {
+      const m = todas.find(x => x.id === s.id);
+      if (m) _apCacheMusicas[s.id] = _normalizarMusicaPalco(m);
+    }
+  } catch (e) {}
+
   await openApresentacao(_apRepList[0].id);
   _renderRepNav();
 }
@@ -2409,31 +2470,49 @@ async function openPalcoRep(id) {
 function _renderRepNav() {
   if (_apRepList.length === 0) return;
   const bar = document.querySelector('.ap-bar');
-  if (!bar || document.getElementById('ap-rep-nav')) return;
-  const nav = document.createElement('div');
-  nav.id = 'ap-rep-nav';
-  nav.style.cssText = 'display:flex;align-items:center;gap:8px;margin-left:auto;margin-right:8px';
-  nav.innerHTML = `
-    <button class="ap-btn" onclick="apRepNav(-1)" title="Música anterior">◀</button>
-    <button class="ap-btn" onclick="toggleSetlistDrawer()" id="ap-rep-pos-btn" style="font-size:12px;font-family:var(--font-m);min-width:64px;text-align:center;padding:0 8px;" title="Ver setlist do show">
-      ${_apRepIdx+1}/${_apRepList.length} 📋
-    </button>
-    <button class="ap-btn" onclick="apRepNav(1)" title="Próxima música">▶</button>`;
-  bar.querySelector('.ap-controls').before(nav);
+  if (!bar) return;
+  if (!document.getElementById('ap-rep-nav')) {
+    const nav = document.createElement('div');
+    nav.id = 'ap-rep-nav';
+    nav.style.cssText = 'display:flex;align-items:center;gap:8px;margin-left:auto;margin-right:8px';
+    nav.innerHTML = `
+      <button class="ap-btn" onclick="apRepNav(-1)" title="Música anterior">◀</button>
+      <button class="ap-btn" onclick="toggleSetlistDrawer()" id="ap-rep-pos-btn" style="font-size:12px;font-family:var(--font-m);min-width:64px;text-align:center;padding:0 8px;" title="Ver setlist do show"></button>
+      <button class="ap-btn" onclick="apRepNav(1)" title="Próxima música">▶</button>`;
+    bar.querySelector('.ap-controls').before(nav);
+  }
+  _atualizarRepNav();
+}
+
+function _atualizarRepNav() {
+  if (!_apRepList.length) return;
+  const posBtn = document.getElementById('ap-rep-pos-btn');
+  if (posBtn) posBtn.textContent = `${_apRepIdx + 1}/${_apRepList.length} 📋`;
   const prox = _apRepList[_apRepIdx + 1];
   const pe = document.getElementById('ap-proxima');
   if (pe) pe.innerHTML = prox
     ? `<button class="ap-proxima" onclick="apRepNav(1)"><span>Próxima</span><b>${escHtml(prox.titulo)}</b><em>${escHtml(prox.tom || '')}</em> ▶</button>`
     : '<div class="ap-proxima fim">Fim do repertório</div>';
+
+  // Atualiza item ativo no drawer se já existir
+  const drawer = document.getElementById('ap-setlist-drawer');
+  if (drawer) {
+    drawer.querySelectorAll('.ap-drawer-item').forEach((btn, i) => {
+      btn.classList.toggle('active', i === _apRepIdx);
+      const tm = btn.querySelector('.tm');
+      if (tm) {
+        tm.textContent = _apRepList[i]?.tom || '';
+        tm.style.color = i === _apRepIdx ? 'var(--accent)' : 'var(--text-dim)';
+      }
+    });
+  }
 }
 
-async function apRepNav(dir) {
+function apRepNav(dir) {
   const next = _apRepIdx + dir;
   if (next < 0 || next >= _apRepList.length) return;
   _apRepIdx = next;
-  closeApresentacao(false);
-  await openApresentacao(_apRepList[_apRepIdx].id);
-  _renderRepNav();
+  return openApresentacao(_apRepList[_apRepIdx].id, { reusarOverlay: true });
 }
 
 function toggleSetlistDrawer() {
@@ -2443,7 +2522,7 @@ function toggleSetlistDrawer() {
       <button class="ap-drawer-item ${i === _apRepIdx ? 'active' : ''}" onclick="apRepNavTo(${i})">
         <span class="num">${String(i + 1).padStart(2, '0')}</span>
         <span class="nm">${escHtml(m.titulo)}</span>
-        <span class="tm" style="color: ${i === _apRepIdx ? 'var(--accent)' : 'var(--text-dim)'}">${m.tom || ''}</span>
+        <span class="tm" style="color: ${i === _apRepIdx ? 'var(--accent)' : 'var(--text-dim)'}">${escHtml(m.tom || '')}</span>
       </button>
     `).join('');
 
@@ -2464,12 +2543,11 @@ function toggleSetlistDrawer() {
   drawer.classList.toggle('open');
 }
 
-async function apRepNavTo(idx) {
+function apRepNavTo(idx) {
   if (idx < 0 || idx >= _apRepList.length) return;
   _apRepIdx = idx;
-  closeApresentacao(false);
-  await openApresentacao(_apRepList[_apRepIdx].id);
-  _renderRepNav();
+  document.getElementById('ap-setlist-drawer')?.classList.remove('open');
+  return openApresentacao(_apRepList[_apRepIdx].id, { reusarOverlay: true });
 }
 
 function toggleAutoScroll() {
@@ -2477,7 +2555,7 @@ function toggleAutoScroll() {
   const btn = document.getElementById('ap-scroll-btn');
   cancelAnimationFrame(_apScrollInterval);
   if (_apScrollActive) {
-    btn.textContent = '⏸'; btn.classList.add('on');
+    if (btn) { btn.textContent = '⏸'; btn.classList.add('on'); }
     // Acumula frações de pixel: scrollTop arredonda e velocidades < 1× ficariam paradas
     let ultimo = null, resto = 0;
     const passo = t => {
@@ -2494,7 +2572,7 @@ function toggleAutoScroll() {
     };
     _apScrollInterval = requestAnimationFrame(passo);
   } else {
-    btn.textContent = '▶'; btn.classList.remove('on');
+    if (btn) { btn.textContent = '▶'; btn.classList.remove('on'); }
   }
 }
 
@@ -2503,6 +2581,47 @@ function setScrollSpeed(v) {
   salvarApPref('speed', _apScrollSpeed);
   const lbl = document.getElementById('ap-speed-val');
   if (lbl) lbl.textContent = parseFloat(v).toFixed(1) + '×';
+}
+
+// ── Metrônomo de precisão (Web Audio lookahead + 2/4, 3/4, 4/4 + Tap) ──
+function _renderMetroDots() {
+  const el = document.getElementById('ap-metro-beats');
+  if (!el) return;
+  el.innerHTML = Array.from({ length: _apCompasso }, (_, i) =>
+    `<div class="metro-dot ${i === 0 ? 'first' : ''}" id="mb-${i}"></div>`
+  ).join('');
+  const compBtn = document.getElementById('ap-metro-comp');
+  if (compBtn) compBtn.textContent = `${_apCompasso}/4`;
+}
+
+function alternarCompassoMetro() {
+  _apCompasso = _apCompasso === 2 ? 3 : (_apCompasso === 3 ? 4 : 2);
+  localStorage.setItem('apCompasso', String(_apCompasso));
+  _apBeat = 0;
+  _renderMetroDots();
+  toast(`Compasso ${_apCompasso}/4`);
+}
+
+function ajustarMetroBpm(delta) {
+  _apBpm = Math.max(40, Math.min(260, (_apBpm || 80) + delta));
+  const info = document.getElementById('ap-metro-info');
+  if (info) info.textContent = _apBpm;
+}
+
+function tapTempoMetro() {
+  const agora = performance.now();
+  if (_apTapTimes.length && agora - _apTapTimes[_apTapTimes.length - 1] > 2000) _apTapTimes = [];
+  _apTapTimes.push(agora);
+  if (_apTapTimes.length > 5) _apTapTimes.shift();
+  if (_apTapTimes.length >= 2) {
+    let soma = 0;
+    for (let i = 1; i < _apTapTimes.length; i++) soma += _apTapTimes[i] - _apTapTimes[i - 1];
+    const mediaMs = soma / (_apTapTimes.length - 1);
+    const novoBpm = Math.max(40, Math.min(260, Math.round(60000 / mediaMs)));
+    _apBpm = novoBpm;
+    const info = document.getElementById('ap-metro-info');
+    if (info) info.textContent = _apBpm;
+  }
 }
 
 function toggleMetronomo() {
@@ -2514,7 +2633,8 @@ function toggleMetronomo() {
     if (btn) btn.classList.add('on');
     if (panel) panel.style.display = 'flex';
     if (toggle) { toggle.textContent = '⏸'; toggle.className = 'metro-toggle'; }
-    
+    _renderMetroDots();
+
     // Inicializa AudioContext no fluxo do clique para contornar restrições do iOS
     if (!_apAudioCtx) {
       _apAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -2522,7 +2642,6 @@ function toggleMetronomo() {
     if (_apAudioCtx.state === 'suspended') {
       _apAudioCtx.resume();
     }
-    
     _startMetronomo();
   } else {
     if (btn) btn.classList.remove('on');
@@ -2532,31 +2651,44 @@ function toggleMetronomo() {
   }
 }
 
-function _startMetronomo() {
-  const ms = Math.round(60000 / _apBpm);
-  _apBeat = 0;
-  clearInterval(_apMetroInterval);
-  _apMetroInterval = setInterval(() => {
-    for (let i = 0; i < 4; i++) {
-      const d = document.getElementById('mb-' + i);
-      if (d) d.classList.remove('on');
+function _agendarCliqueMetro(beatNum, tempo) {
+  try {
+    if (_apAudioCtx) {
+      const osc = _apAudioCtx.createOscillator();
+      const gain = _apAudioCtx.createGain();
+      osc.connect(gain);
+      gain.connect(_apAudioCtx.destination);
+      osc.frequency.setValueAtTime(beatNum === 0 ? 1100 : 800, tempo);
+      gain.gain.setValueAtTime(beatNum === 0 ? 0.22 : 0.14, tempo);
+      gain.gain.exponentialRampToValueAtTime(0.001, tempo + 0.04);
+      osc.start(tempo);
+      osc.stop(tempo + 0.045);
     }
-    const dot = document.getElementById('mb-' + _apBeat);
-    if (dot) dot.classList.add('on');
-    try {
-      if (_apAudioCtx) {
-        const osc = _apAudioCtx.createOscillator();
-        const gain = _apAudioCtx.createGain();
-        osc.connect(gain);
-        gain.connect(_apAudioCtx.destination);
-        osc.frequency.value = _apBeat === 0 ? 1000 : 800;
-        gain.gain.value = 0.18;
-        osc.start();
-        osc.stop(_apAudioCtx.currentTime + 0.04);
-      }
-    } catch(e) {}
-    _apBeat = (_apBeat + 1) % 4;
-  }, ms);
+  } catch (e) {}
+
+  const atrasoMs = _apAudioCtx ? Math.max(0, (tempo - _apAudioCtx.currentTime) * 1000) : 0;
+  setTimeout(() => {
+    if (!_apMetroActive) return;
+    for (let i = 0; i < _apCompasso; i++) {
+      document.getElementById('mb-' + i)?.classList.remove('on');
+    }
+    document.getElementById('mb-' + beatNum)?.classList.add('on');
+  }, atrasoMs);
+}
+
+function _startMetronomo() {
+  clearInterval(_apMetroInterval);
+  _apBeat = 0;
+  _apNextNoteTime = _apAudioCtx ? _apAudioCtx.currentTime + 0.03 : 0;
+  const scheduleAhead = 0.1; // segundos
+  _apMetroInterval = setInterval(() => {
+    if (!_apMetroActive || !_apAudioCtx) return;
+    while (_apNextNoteTime < _apAudioCtx.currentTime + scheduleAhead) {
+      _agendarCliqueMetro(_apBeat, _apNextNoteTime);
+      _apNextNoteTime += 60 / Math.max(40, _apBpm);
+      _apBeat = (_apBeat + 1) % _apCompasso;
+    }
+  }, 25);
 }
 
 // ── Pedal Bluetooth (passador de páginas) ──────────────────────────────
@@ -2645,7 +2777,12 @@ function pedalPasso(dir) {
 }
 
 function apKeyHandler(e) {
-  if (e.key === 'Escape') { closeApresentacao(); return; }
+  if (document.getElementById('pw-modal-root')) return;
+  if (e.key === 'Escape') {
+    if (document.getElementById('cavaco-pop')) { fecharDiagramaCavaco(); return; }
+    closeApresentacao();
+    return;
+  }
   const ehSink = e.target?.id === 'ap-pedal-sink';
   if (ehSink && e.target) e.target.value = '';
   if (document.getElementById('pedal-teste')) {
@@ -2732,11 +2869,14 @@ function closeApresentacao(resetRep = true) {
   releaseWakeLock();
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   document.removeEventListener('keydown', apKeyHandler);
+  document.getElementById('cavaco-pop')?.remove();
   document.getElementById('ap-root')?.remove();
+  _apMusicaAtual = null;
 
   if (resetRep) {
     _apRepList = [];
     _apRepIdx = -1;
+    _apTranspSessao = {};
   }
 }
 
@@ -2810,7 +2950,7 @@ async function renderStats() {
           <div class="tagcloud">
             ${stats.top_tags.map(t=>`
               <span class="tag-cloud-item" style="font-size:${12 + t.n * 1.4}px">
-                ${t.tag}<span class="n">${t.n}</span>
+                ${escHtml(t.tag)}<span class="n">${t.n}</span>
               </span>`).join('')}
           </div>
         </div>
@@ -2881,6 +3021,7 @@ async function renderRepertorios() {
                     ${durStr ? `<span><b>${durStr}</b></span>` : ''}
                   </div>
                   <div style="display:flex;gap:6px" onclick="event.stopPropagation()">
+                    <button class="btn btn-quiet btn-sm" onclick="duplicarRep('${r.id}',${nomeEsc})" title="Duplicar repertório">⧉</button>
                     <button class="btn btn-quiet btn-sm" onclick="openQRCode('${r.id}',${nomeEsc})">QR</button>
                     <button class="btn btn-quiet btn-sm" onclick="gerarPDF('${r.id}',${nomeEsc})">PDF</button>
                     <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openPalcoRep('${r.id}')">▶ Palco</button>
@@ -2927,14 +3068,51 @@ async function doNovoRep() {
 // ── Editar repertório ──────────────────────────────────────────────────
 let editRep = null;
 let dragSrc = null;
+let _repTodasMusicas = [];
+let _repDispTom = '';
+let _repDispTag = '';
+
+async function duplicarRep(id, nome) {
+  try {
+    const r = await api.post(`/api/repertorios/${id}/duplicar`, {});
+    if (r.erro) throw new Error(r.erro);
+    toast(r.offline ? '💾 Repertório duplicado localmente' : `✅ Repertório “${r.nome || nome + ' (cópia)'}” criado!`);
+    await renderRepertorios();
+  } catch (e) {
+    toast('❌ ' + e.message, 'err');
+  }
+}
+
+function _renderRepSelectedItems(musicas) {
+  return (musicas || []).map(m => `
+    <div class="drag-item" draggable="true" data-id="${m.id}"
+      ondragstart="dragSrc=this;this.classList.add('dragging')"
+      ondragend="this.classList.remove('dragging')">
+      <span class="drag-handle" title="Arrastar para reordenar">⠿</span>
+      <div class="drag-arrows" style="display:flex;flex-direction:column;gap:1px;margin-right:2px;flex-shrink:0;">
+        <button class="btn btn-quiet btn-xs btn-icon-only" onclick="event.stopPropagation();moveSongInRep('${m.id}', -1)" title="Mover para cima" style="padding:0;width:18px;height:14px;line-height:1;font-size:8px;display:flex;align-items:center;justify-content:center;">▲</button>
+        <button class="btn btn-quiet btn-xs btn-icon-only" onclick="event.stopPropagation();moveSongInRep('${m.id}', 1)" title="Mover para baixo" style="padding:0;width:18px;height:14px;line-height:1;font-size:8px;display:flex;align-items:center;justify-content:center;">▼</button>
+      </div>
+      <div class="di-info">
+        <div class="di-title">${escHtml(m.titulo)}</div>
+        <div class="di-artist">${escHtml(m.artista)} · <span>${escHtml(m.tom)}</span></div>
+      </div>
+      <button class="btn btn-quiet btn-xs btn-icon-only" onclick="removerDaLista('${m.id}')" title="Remover da lista">✕</button>
+    </div>
+  `).join('') || '<div style="color:var(--text-faint);font-size:13px;text-align:center;padding:40px 0;border:1px dashed var(--line);border-radius:var(--radius-xs)">Setlist vazio. Adicione músicas →</div>';
+}
 
 async function openEditRep(id) {
   const reps = await api.get('/api/repertorios');
-  editRep = reps.find(r=>r.id===id);
-  if(!editRep) return;
-  const todasMusicas = await api.get('/api/musicas');
-  const selecionadasIds = (editRep.musicas||[]).map(m=>m.id);
-  const disponiveis = todasMusicas.filter(m=>!selecionadasIds.includes(m.id));
+  editRep = reps.find(r => r.id === id);
+  if (!editRep) return;
+  _repTodasMusicas = await carregarMusicasMem(false);
+  _repDispTom = '';
+  _repDispTag = '';
+  const selecionadasIds = (editRep.musicas || []).map(m => m.id);
+  const disponiveis = _repTodasMusicas.filter(m => !selecionadasIds.includes(m.id));
+  const tonsDisp = [...new Set(_repTodasMusicas.map(m => m.tom).filter(Boolean))].sort();
+  const tagsDisp = [...new Set(_repTodasMusicas.flatMap(m => m.tags || []))].sort();
 
   modal(`
     <div class="modal-header">
@@ -2942,7 +3120,7 @@ async function openEditRep(id) {
       <button class="close-btn" onclick="closeModal()">×</button>
     </div>
 
-    <div class="form-group" style="margin-bottom:28px">
+    <div class="form-group" style="margin-bottom:24px">
       <label>Modificar Nome</label>
       <div style="display:flex;gap:12px">
         <input id="rep-edit-nome" value="${escAttr(editRep.nome)}" style="flex:1" onkeydown="if(event.key==='Enter')saveRepNome('${id}')">
@@ -2957,29 +3135,24 @@ async function openEditRep(id) {
           <span id="rep-selected-count">Setlist Atual (${(editRep.musicas||[]).length})</span>
         </div>
         <div class="drag-list" id="drag-selected" ondragover="event.preventDefault()" ondrop="onDrop(event,'selected')">
-          ${(editRep.musicas||[]).map((m,i)=>`
-            <div class="drag-item" draggable="true" data-id="${m.id}"
-              ondragstart="dragSrc=this;this.classList.add('dragging')"
-              ondragend="this.classList.remove('dragging')">
-              <span class="drag-handle">⠿</span>
-              <div class="drag-arrows" style="display:flex;flex-direction:column;gap:1px;margin-right:2px;flex-shrink:0;">
-                <button class="btn btn-quiet btn-xs btn-icon-only" onclick="event.stopPropagation();moveSongInRep('${m.id}', -1)" title="Mover para cima" style="padding:0;width:18px;height:14px;line-height:1;font-size:8px;display:flex;align-items:center;justify-content:center;">▲</button>
-                <button class="btn btn-quiet btn-xs btn-icon-only" onclick="event.stopPropagation();moveSongInRep('${m.id}', 1)" title="Mover para baixo" style="padding:0;width:18px;height:14px;line-height:1;font-size:8px;display:flex;align-items:center;justify-content:center;">▼</button>
-              </div>
-              <div class="di-info">
-                <div class="di-title">${escHtml(m.titulo)}</div>
-                <div class="di-artist">${escHtml(m.artista)} · <span>${escHtml(m.tom)}</span></div>
-              </div>
-              <button class="btn btn-quiet btn-xs btn-icon-only" onclick="removerDaLista('${m.id}')" title="Remover da lista">✕</button>
-            </div>
-          `).join('') || '<div style="color:var(--text-faint);font-size:13px;text-align:center;padding:40px 0;border:1px dashed var(--line);border-radius:var(--radius-xs)">Setlist vazio. Adicione músicas →</div>'}
+          ${_renderRepSelectedItems(editRep.musicas)}
         </div>
       </div>
 
       <!-- Disponíveis -->
       <div style="background:rgba(255,255,255,0.02);border:1px solid var(--line);border-radius:var(--radius-sm);padding:16px">
         <div class="col-title" id="rep-avail-count">Adicionar Novas (${disponiveis.length})</div>
-        <input placeholder="Buscar na biblioteca..." id="rep-avail-search" style="margin-bottom:16px;" oninput="filtrarDisp(this.value)">
+        <input placeholder="Buscar na biblioteca..." id="rep-avail-search" style="margin-bottom:8px;" oninput="filtrarDisp()">
+        <div class="rep-disp-filters">
+          <select id="rep-avail-tom" onchange="_repDispTom=this.value;filtrarDisp()">
+            <option value="">Tom: Todos</option>
+            ${tonsDisp.map(t => `<option value="${escAttr(t)}">${escHtml(t)}</option>`).join('')}
+          </select>
+          <select id="rep-avail-tag" onchange="_repDispTag=this.value;filtrarDisp()">
+            <option value="">Estilo: Todos</option>
+            ${tagsDisp.map(t => `<option value="${escAttr(t)}">${escHtml(t)}</option>`).join('')}
+          </select>
+        </div>
         <div class="avail-scroll" id="avail-list">
           ${renderDisponiveis(disponiveis)}
         </div>
@@ -2988,9 +3161,11 @@ async function openEditRep(id) {
 
     <div class="modal-footer">
       <button class="btn btn-danger btn-sm" onclick="delRep('${id}',${jsArg(editRep.nome)},true)">🗑️ Excluir Geral</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal();duplicarRep('${id}',${jsArg(editRep.nome)})">⧉ Duplicar</button>
       <button class="btn btn-ghost" onclick="closeModal()">Sair</button>
       <button class="btn btn-green" onclick="closeModal();gerarPDF('${id}',${jsArg(editRep.nome)})">📄 Baixar Livro em PDF</button>
     </div>`, 'modal-lg');
+  ligarArrasteRep();
 }
 
 function renderDisponiveis(lista) {
@@ -3005,12 +3180,16 @@ function renderDisponiveis(lista) {
     </div>`).join('');
 }
 
-async function filtrarDisp(q) {
-  const todas = await api.get('/api/musicas' + (q ? `?q=${encodeURIComponent(q)}` : ''));
+async function filtrarDisp(qArg) {
+  const inputEl = document.getElementById('rep-avail-search');
+  const q = qArg !== undefined ? qArg : (inputEl ? inputEl.value : '');
+  const todas = _repTodasMusicas.length ? _repTodasMusicas : await carregarMusicasMem(false);
   const qNorm = removeAccents(q).toLowerCase();
   const selIds = getSelectedIds();
   const disp = todas.filter(m => {
     if (selIds.includes(m.id)) return false;
+    if (_repDispTom && m.tom !== _repDispTom) return false;
+    if (_repDispTag && !(m.tags || []).includes(_repDispTag)) return false;
     if (!qNorm) return true;
     const titNorm = removeAccents(m.titulo || '').toLowerCase();
     const artNorm = removeAccents(m.artista || '').toLowerCase();
@@ -3018,10 +3197,69 @@ async function filtrarDisp(q) {
     return titNorm.includes(qNorm) || artNorm.includes(qNorm) || tomNorm.includes(qNorm);
   });
   const el = document.getElementById('avail-list');
-  if(el) el.innerHTML = renderDisponiveis(disp);
+  if (el) el.innerHTML = renderDisponiveis(disp);
   const countEl = document.getElementById('rep-avail-count');
   if (countEl) countEl.textContent = `Adicionar Novas (${disp.length})`;
 }
+
+// Reordenação por arraste com Pointer Events (funciona no toque do iPhone/Android e no mouse)
+let _repDrag = null;
+
+function _limparArrasteRep() {
+  if (!_repDrag) return;
+  _repDrag.fantasma?.remove();
+  _repDrag.item?.classList.remove('dragging');
+  document.querySelector('#drag-selected .drag-alvo')?.classList.remove('drag-alvo');
+  _repDrag = null;
+}
+
+function ligarArrasteRep() {
+  const list = document.getElementById('drag-selected');
+  if (!list || list.dataset.touchDragBound) return;
+  list.dataset.touchDragBound = '1';
+  list.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse') return; // mouse usa drag nativo ou alça
+    const handle = e.target.closest('.drag-handle');
+    const item = handle?.closest('.drag-item');
+    if (!item) return;
+    e.preventDefault();
+    const f = document.createElement('div');
+    f.className = 'gr-fantasma';
+    f.textContent = item.querySelector('.di-title')?.textContent || 'Música';
+    document.body.appendChild(f);
+    f.style.left = `${e.clientX}px`;
+    f.style.top = `${e.clientY}px`;
+    item.classList.add('dragging');
+    _repDrag = { id: item.dataset.id, item, fantasma: f, pointerId: e.pointerId };
+  });
+  list.addEventListener('touchmove', e => { if (_repDrag) e.preventDefault(); }, { passive: false });
+}
+
+document.addEventListener('pointermove', e => {
+  if (!_repDrag || e.pointerId !== _repDrag.pointerId) return;
+  e.preventDefault();
+  _repDrag.fantasma.style.left = `${e.clientX}px`;
+  _repDrag.fantasma.style.top = `${e.clientY}px`;
+  const alvo = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('#drag-selected .drag-item');
+  document.querySelector('#drag-selected .drag-alvo')?.classList.remove('drag-alvo');
+  if (alvo && alvo !== _repDrag.item) alvo.classList.add('drag-alvo');
+});
+
+document.addEventListener('pointerup', e => {
+  if (!_repDrag || e.pointerId !== _repDrag.pointerId) return;
+  const origemId = _repDrag.id;
+  const alvo = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('#drag-selected .drag-item');
+  const alvoId = alvo?.dataset?.id;
+  _limparArrasteRep();
+  if (!alvoId || alvoId === origemId) return;
+  const ids = getSelectedIds();
+  const de = ids.indexOf(origemId), para = ids.indexOf(alvoId);
+  if (de === -1 || para === -1) return;
+  ids.splice(para, 0, ids.splice(de, 1)[0]);
+  salvarMusicasRep(ids);
+});
+
+document.addEventListener('pointercancel', _limparArrasteRep);
 
 // A lista vem da memória, nunca da tela: uma janela fechando perde os ids e gravaria o repertório vazio
 function getSelectedIds() {
@@ -3044,29 +3282,12 @@ async function refreshEditRepLists() {
   const selectedContainer = document.getElementById('drag-selected');
   const countEl = document.getElementById('rep-selected-count');
   if (countEl) countEl.textContent = `Setlist Atual (${(editRep.musicas||[]).length})`;
-  
+
   if (selectedContainer) {
-    selectedContainer.innerHTML = (editRep.musicas||[]).map((m,i)=>`
-      <div class="drag-item" draggable="true" data-id="${m.id}"
-        ondragstart="dragSrc=this;this.classList.add('dragging')"
-        ondragend="this.classList.remove('dragging')">
-        <span class="drag-handle">⠿</span>
-        <div class="drag-arrows" style="display:flex;flex-direction:column;gap:1px;margin-right:2px;flex-shrink:0;">
-          <button class="btn btn-quiet btn-xs btn-icon-only" onclick="event.stopPropagation();moveSongInRep('${m.id}', -1)" title="Mover para cima" style="padding:0;width:18px;height:14px;line-height:1;font-size:8px;display:flex;align-items:center;justify-content:center;">▲</button>
-          <button class="btn btn-quiet btn-xs btn-icon-only" onclick="event.stopPropagation();moveSongInRep('${m.id}', 1)" title="Mover para baixo" style="padding:0;width:18px;height:14px;line-height:1;font-size:8px;display:flex;align-items:center;justify-content:center;">▼</button>
-        </div>
-        <div class="di-info">
-          <div class="di-title">${escHtml(m.titulo)}</div>
-          <div class="di-artist">${escHtml(m.artista)} · <span>${escHtml(m.tom)}</span></div>
-        </div>
-        <button class="btn btn-quiet btn-xs btn-icon-only" onclick="removerDaLista('${m.id}')" title="Remover da lista">✕</button>
-      </div>
-    `).join('') || '<div style="color:var(--text-faint);font-size:13px;text-align:center;padding:40px 0;border:1px dashed var(--line);border-radius:var(--radius-xs)">Setlist vazio. Adicione músicas →</div>';
+    selectedContainer.innerHTML = _renderRepSelectedItems(editRep.musicas);
   }
 
-  const searchInput = document.getElementById('rep-avail-search');
-  const q = searchInput ? searchInput.value : '';
-  await filtrarDisp(q);
+  await filtrarDisp();
   renderRepertorios();
 }
 
@@ -3242,18 +3463,25 @@ function applyAppearance() {
   root.style.setProperty('--font-d', f.display);
 }
 
-function saveApperanceKey(key, value) {
+function saveAppearanceKey(key, value) {
   localStorage.setItem(key, value);
   applyAppearance();
 }
+const saveApperanceKey = saveAppearanceKey;
 
-function openAparência() {
+function limparSenhaAdmin() {
+  localStorage.removeItem('adminPassword');
+  toast('🔒 Senha removida deste dispositivo');
+  openAparencia();
+}
+
+function openAparencia() {
   const bg = localStorage.getItem('sm-bg') || 'midnight';
   const density = localStorage.getItem('sm-density') || 'cozy';
   const cards = localStorage.getItem('sm-cards') || 'glass';
-  const layout = localStorage.getItem('sm-layout') || 'sidebar';
   const accent = localStorage.getItem('sm-accent') || 'gold';
   const font = localStorage.getItem('sm-font') || 'fraunces';
+  const temSenha = !!localStorage.getItem('adminPassword');
 
   modal(`
     <div class="modal-header">
@@ -3262,7 +3490,7 @@ function openAparência() {
     </div>
     <div class="form-group" style="margin-bottom: 14px;">
       <label>Cor de Destaque (Acento)</label>
-      <select id="ap-accent-sel" onchange="saveApperanceKey('sm-accent', this.value)">
+      <select id="ap-accent-sel" onchange="saveAppearanceKey('sm-accent', this.value)">
         <option value="gold" ${accent==='gold'?'selected':''}>Dourado (Original)</option>
         <option value="copper" ${accent==='copper'?'selected':''}>Cobre Quente</option>
         <option value="emerald" ${accent==='emerald'?'selected':''}>Verde Esmeralda</option>
@@ -3272,15 +3500,16 @@ function openAparência() {
     </div>
     <div class="form-group" style="margin-bottom: 14px;">
       <label>Tema de Fundo</label>
-      <select id="ap-bg-sel" onchange="saveApperanceKey('sm-bg', this.value)">
+      <select id="ap-bg-sel" onchange="saveAppearanceKey('sm-bg', this.value)">
         <option value="midnight" ${bg==='midnight'?'selected':''}>Meia-noite (Escuro Azul)</option>
         <option value="warm" ${bg==='warm'?'selected':''}>Quente (Escuro Marrom)</option>
         <option value="cool" ${bg==='cool'?'selected':''}>Frio (Escuro Cinza)</option>
+        <option value="sunlight" ${bg==='sunlight'?'selected':''}>Claro — Palco ao Sol (Alto Contraste)</option>
       </select>
     </div>
     <div class="form-group" style="margin-bottom: 14px;">
       <label>Estilo dos Cartões</label>
-      <select id="ap-cards-sel" onchange="saveApperanceKey('sm-cards', this.value)">
+      <select id="ap-cards-sel" onchange="saveAppearanceKey('sm-cards', this.value)">
         <option value="glass" ${cards==='glass'?'selected':''}>Vidro Translúcido (Glassmorphism)</option>
         <option value="flat" ${cards==='flat'?'selected':''}>Plano Sólido (Flat)</option>
         <option value="outlined" ${cards==='outlined'?'selected':''}>Apenas Linha (Outlined)</option>
@@ -3288,7 +3517,7 @@ function openAparência() {
     </div>
     <div class="form-group" style="margin-bottom: 14px;">
       <label>Densidade do Espaçamento</label>
-      <select id="ap-density-sel" onchange="saveApperanceKey('sm-density', this.value)">
+      <select id="ap-density-sel" onchange="saveAppearanceKey('sm-density', this.value)">
         <option value="compact" ${density==='compact'?'selected':''}>Compacto</option>
         <option value="cozy" ${density==='cozy'?'selected':''}>Aconchegante (Cozy)</option>
         <option value="comfy" ${density==='comfy'?'selected':''}>Espaçoso (Comfy)</option>
@@ -3296,16 +3525,23 @@ function openAparência() {
     </div>
     <div class="form-group" style="margin-bottom: 14px;">
       <label>Tipografia de Destaque</label>
-      <select id="ap-font-sel" onchange="saveApperanceKey('sm-font', this.value)">
+      <select id="ap-font-sel" onchange="saveAppearanceKey('sm-font', this.value)">
         <option value="fraunces" ${font==='fraunces'?'selected':''}>Fraunces (Serifada Elegante)</option>
         <option value="sansonly" ${font==='sansonly'?'selected':''}>DM Sans (Moderna Sem Serifas)</option>
       </select>
     </div>
+    ${temSenha ? `
+      <div class="form-group" style="margin-bottom: 14px; padding-top: 10px; border-top: 1px solid var(--line);">
+        <label>Acesso de Administrador</label>
+        <button class="btn btn-ghost btn-sm" onclick="limparSenhaAdmin()">🔒 Esquecer senha salva neste aparelho</button>
+      </div>
+    ` : ''}
     <div class="modal-footer">
       <button class="btn btn-primary" onclick="closeModal()">Concluído</button>
     </div>
   `, 'modal-sm');
 }
+const openAparência = openAparencia;
 
 // ── Pre-cache para uso offline ─────────────────────────────────────────
 async function preCacheCriticalData() {

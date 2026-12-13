@@ -30,6 +30,14 @@ def test_transpoe_linha_nao_mexe_em_outro_texto():
     assert A.transpoe_linha('C  Am7', 2).split() == ['D', 'Bm7']
 
 
+def test_transpoe_linha_acordes_complexos_alinhamento_e_bemois():
+    assert A.transpoe_linha('Bm7(5-)/F   D7(9)/A', 2) == 'C#m7(5-)/G  E7(9)/B'
+    assert A.transpoe_linha('C   A7   Dm', 5, bemol=True).split() == ['F', 'D7', 'Gm']
+    assert A.transpoe_acorde('A', 1, bemol=True) == 'Bb'
+    assert A.usar_bemol('F') and A.usar_bemol('Dm') and not A.usar_bemol('G')
+    assert A.tom_apos_st('G', 3) == 'Bb'
+
+
 def test_transpoe_tabela_preserva_repeticao():
     r = A.transpoe_tabela([{'nome_secao': 'Intro x2', 'grid': [['C', '%', 'x2', '']]}], 2)
     assert r[0]['grid'] == [['D', '%', 'x2', ''] ] and r[0]['nome_secao'] == 'Intro x2'

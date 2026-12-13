@@ -41,6 +41,51 @@
 :root[data-bg="warm"]    { --bg: #0a0908; --bg-2: #14110d; }
 :root[data-bg="cool"]    { --bg: #07080a; --bg-2: #0d0f13; }
 :root[data-bg="midnight"]{ --bg: #060810; --bg-2: #0c1020; }
+:root[data-bg="sunlight"] {
+  --bg: #faf7f0;
+  --bg-2: #f1ece0;
+  --panel: rgba(255, 255, 255, 0.92);
+  --panel-2: rgba(20, 18, 16, 0.04);
+  --line: rgba(20, 18, 16, 0.12);
+  --line-2: rgba(20, 18, 16, 0.22);
+  --text: #141210;
+  --text-dim: #4c463d;
+  --text-faint: #7a7266;
+  --accent: #9a5b00;
+  --accent-2: #b87008;
+  --accent-glow: 0 0 18px rgba(154, 91, 0, 0.16);
+}
+:root[data-bg="sunlight"] .ap-overlay { background: #faf7f0; color: #141210; }
+:root[data-bg="sunlight"] .ap-bar { background: rgba(250, 247, 240, 0.94); border-bottom-color: rgba(20, 18, 16, 0.14); }
+:root[data-bg="sunlight"] .ap-btn,
+:root[data-bg="sunlight"] .ap-back,
+:root[data-bg="sunlight"] .btn-ghost,
+:root[data-bg="sunlight"] .btn-quiet,
+:root[data-bg="sunlight"] .tb-btn {
+  background: rgba(20, 18, 16, 0.05);
+  color: #141210;
+  border-color: rgba(20, 18, 16, 0.16);
+}
+:root[data-bg="sunlight"] .modal,
+:root[data-bg="sunlight"] .ap-drawer,
+:root[data-bg="sunlight"] .metro,
+:root[data-bg="sunlight"] .pedal-teste,
+:root[data-bg="sunlight"] .cavaco-pop {
+  background: #ffffff;
+  color: #141210;
+  border-color: rgba(20, 18, 16, 0.16);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.15);
+}
+:root[data-bg="sunlight"] input,
+:root[data-bg="sunlight"] textarea,
+:root[data-bg="sunlight"] select {
+  background: #ffffff;
+  color: #141210;
+  border-color: rgba(20, 18, 16, 0.2);
+}
+:root[data-bg="sunlight"] .cifra-preview { background: #f5f1e6; }
+:root[data-bg="sunlight"] .ap-grid-row { background: #ffffff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06); }
+:root[data-bg="sunlight"] .bottom-nav { background: rgba(250, 247, 240, 0.96); }
 
 /* card variants */
 :root[data-cards="glass"] .card,
@@ -1422,3 +1467,112 @@ select {
 .pedal-ok { color: var(--accent); }
 .pedal-ruim { color: var(--text); }
 .pedal-nada { color: var(--text-dim); }
+
+/* ── Notas no palco ──────────────────────────────────────────────────── */
+.ap-notas {
+  max-width: 820px;
+  margin: 0 auto 18px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklab, var(--accent) 35%, transparent);
+  background: color-mix(in oklab, var(--accent) 9%, transparent);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: calc(14px * var(--ap-zoom, 1));
+  line-height: 1.45;
+  color: var(--text);
+}
+.ap-notas-ico { flex-shrink: 0; }
+.ap-notas-txt { white-space: pre-wrap; }
+
+/* ── Acordes clicáveis e Popover de Cavaquinho ───────────────────────── */
+.ap-ch, .ap-ch-click { cursor: pointer; border-radius: 4px; transition: background 0.12s ease; }
+.ap-ch:hover, .ap-ch-click:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); }
+
+.cavaco-pop-bg {
+  position: fixed; inset: 0; z-index: 2200;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(4px);
+  display: flex; align-items: center; justify-content: center;
+  padding: 16px;
+}
+.cavaco-pop {
+  background: var(--bg-2, #14110d);
+  border: 1px solid color-mix(in oklab, var(--accent) 40%, transparent);
+  border-radius: 16px;
+  padding: 16px 20px 18px;
+  min-width: 220px;
+  max-width: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+}
+.cavaco-pop-h {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.cavaco-pop-title {
+  font-family: var(--font-m);
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--accent);
+  line-height: 1.1;
+}
+.cavaco-pop-sub {
+  font-family: var(--font-m);
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 3px;
+}
+.cavaco-pop-frets {
+  font-family: var(--font-m);
+  font-size: 12px;
+  color: var(--text-dim);
+  letter-spacing: 0.04em;
+}
+.cavaco-svg { color: var(--text); }
+
+/* ── Controles extras do metrônomo (2/4, 3/4, 4/4, BPM +/- e Tap) ────── */
+.metro-bpm-ctrl { display: flex; align-items: center; gap: 8px; }
+.metro-extra { display: flex; align-items: center; gap: 6px; }
+.metro-mini-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--line-2);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 5px 9px;
+  font-family: var(--font-m);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.metro-mini-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ── Modal de senha acima de modais e do palco ───────────────────────── */
+.pw-overlay { z-index: 2500 !important; }
+
+/* ── Repertório: filtros internos + arraste touch ────────────────────── */
+.rep-disp-filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.rep-disp-filters select { height: 36px; font-size: 12px; padding: 0 24px 0 10px; margin: 0; }
+.drag-handle { touch-action: none; cursor: grab; padding: 4px 2px; }
+.drag-item.drag-alvo {
+  border-color: var(--accent) !important;
+  background: color-mix(in oklab, var(--accent) 14%, transparent) !important;
+}
+
+@media (max-width: 768px) {
+  .searchrow { flex-wrap: wrap; }
+  .searchrow .search { flex: 1 1 100%; }
+  #filter-tom, #filter-sort { flex: 1 1 0 !important; width: auto !important; }
+}
